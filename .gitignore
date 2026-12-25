@@ -1,0 +1,45 @@
+# Compiled Go binaries (anchored so cmd/fusion/ is NOT ignored)
+/fusion
+*.exe
+*.dll
+*.so
+*.dylib
+bin/
+dist/
+
+# Local-only agent handoff guide (must not be pushed)
+AGENTS.md
+
+# Environment & secrets (keep template)
+.env
+.env.*
+!.env.example
+
+# Local config overrides
+config.local.toml
+
+# Local SQLite databases & journals
+*.db
+*.sqlite
+*.sqlite3
+*-wal
+*-shm
+*.db-journal
+
+# Go test / coverage / profile / temp outputs
+*.test
+*.out
+coverage.*
+*.prof
+*.tmp
+tmp/
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+Desktop.ini
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
