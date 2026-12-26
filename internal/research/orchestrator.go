@@ -28,8 +28,8 @@ type OrchestratorOptions struct {
 	Spend          SpendRecorder
 	Policy         *security.Policy
 	LLM            LLMClient
-	MaxConcurrency int  // 0 defaults to 4; capped at 4.
-	MaxRetries     int  // 0 defaults to 2; negative disables retries; capped at 2 (BR-8).
+	MaxConcurrency int // 0 defaults to 4; capped at 4.
+	MaxRetries     int // 0 defaults to 2; negative disables retries; capped at 2 (BR-8).
 	RetryBaseDelay time.Duration
 	Sleep          func(ctx context.Context, d time.Duration) error
 	Now            func() time.Time
@@ -514,7 +514,13 @@ func (o *Orchestrator) runAdapterWithRetry(
 	var lastStatus model.ProviderStatus
 	var lastErr error
 
-	for attempt := 0; attempt <= o.opts.MaxRetries; attempt++ {
+	// Repeating a Browserless session could consume more units, even if
+	// the error came from the secondary web search.
+	retries := o.opts.MaxRetries
+	if meta.Backend == model.GoogleAIModeBackend {
+		retries = 0
+	}
+	for attempt := 0; attempt <= retries; attempt++ {
 		if ctx.Err() != nil {
 			state := model.ProviderCancelled
 			if errors.Is(ctx.Err(), context.DeadlineExceeded) {
@@ -538,7 +544,7 @@ func (o *Orchestrator) runAdapterWithRetry(
 		// Track whether this attempt emitted any result before returning.
 		attemptCount := 0
 		wrappedEmit := func(ev model.AdapterEvent) {
-			if ev.Source != nil || ev.Trend != nil {
+			if ev.Source != nil {
 				attemptCount++
 			}
 			emit(ev)
@@ -607,7 +613,7 @@ func (o *Orchestrator) runAdapterWithRetry(
 		}
 
 		// Transient failure (timeout / 5xx / temporary network): retry with bounded exponential backoff + jitter.
-		if attempt < o.opts.MaxRetries && ctx.Err() == nil && isTransientError(st, err, errCode) {
+		if attempt < retries && ctx.Err() == nil && isTransientError(st, err, errCode) {
 			backoff := retryBackoff(o.opts.RetryBaseDelay, attempt)
 			if sleepErr := o.opts.Sleep(ctx, backoff); sleepErr != nil {
 				break

@@ -15,6 +15,16 @@ import (
 func strPtr(s string) *string { return &s }
 func intPtr(i int) *int       { return &i }
 
+func TestFailedTrendIsNotEvidence(t *testing.T) {
+	req := model.SearchRequest{SearchID: uuid.New(), Query: "test", Mode: model.ModeQuick}
+	trend := &model.TopicTrendReport{Keyword: "test", Geo: "IN", DataStatus: model.TrendDataFailed}
+	status := model.ProviderStatus{Provider: model.ProviderTopicTrends, State: model.ProviderDegraded}
+	snap, byID, err := BuildSnapshot(req, nil, trend, []model.ProviderStatus{status}, time.Now())
+	if err != nil || snap.TopicTrendSourceID != nil || len(byID) != 0 || len(snap.DegradedProviders) != 1 {
+		t.Fatalf("failed trend must appear only as degraded: %+v, %v", snap, err)
+	}
+}
+
 func TestNormalizeDedupeAndThreadResolution(t *testing.T) {
 	now := time.Date(2026, 12, 25, 12, 0, 0, 0, time.UTC)
 	searchID := uuid.New()

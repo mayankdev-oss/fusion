@@ -3,6 +3,9 @@ package providers
 import (
 	"context"
 	"errors"
+	"net/http"
+	"net/http/httptest"
+	"os"
 	"os/exec"
 	"slices"
 	"strings"
@@ -195,6 +198,7 @@ func TestRedditLocalNotInstalledAndBlockDetection(t *testing.T) {
 		},
 	}
 	adapter := NewRedditLocalAdapter(config.Default().Adapters, missingRunner)
+	adapter.DisableFallback = true
 	st, err := adapter.Search(context.Background(), model.SearchRequest{Query: "test"}, model.DefaultModeLimits(model.ModeQuick), nil)
 	if !IsBlockError(err) || st.State != model.ProviderDegraded || *st.ErrorCode != "init_failed" {
 		t.Fatalf("expected init_failed block error, got err=%v st=%+v", err, st)
@@ -228,5 +232,96 @@ func TestRedditLocalNotInstalledAndBlockDetection(t *testing.T) {
 				t.Fatalf("expected code %q, got %v", tc.code, status.ErrorCode)
 			}
 		})
+	}
+}
+
+func TestRedditInstallerOnlyCLI(t *testing.T) {
+	if os.Getenv("FUSION_TEST_INSTALLER_ONLY") == "1" {
+		os.Stderr.WriteString("reddrix: error: argument command: invalid choice: 'search' (choose from 'install')")
+		os.Exit(2)
+	}
+	t.Setenv("FUSION_TEST_INSTALLER_ONLY", "1")
+	runner := &mockRunner{runFn: func(ctx context.Context, _ string, _ ...string) ([]byte, error) {
+		return ExecCommandRunner{}.Run(ctx, os.Args[0], "-test.run=^TestRedditInstallerOnlyCLI$")
+	}}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`<a class="result__a" href="https://www.reddit.com/r/test/comments/abc123/test/">Test</a>`))
+	}))
+	defer srv.Close()
+	adapter := NewRedditLocalAdapter(config.Default().Adapters, runner)
+	adapter.FallbackBaseURL = srv.URL
+	st, err := adapter.Search(context.Background(), model.SearchRequest{Query: "test"}, model.DefaultModeLimits(model.ModeQuick), nil)
+	if err != nil || st.AdapterBackend != ddgRedditFallback || st.State != model.ProviderPartial || st.ResultCount != 1 {
+		t.Fatalf("expected partial fallback for installer-only CLI: %+v, %v", st, err)
+	}
+}
+
+func TestRedditLocalMissingReddrixFallsBackToDDG(t *testing.T) {
+	var seenQuery string
+	ddgSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		seenQuery = r.URL.Query().Get("q")
+		_, _ = w.Write([]byte(`<html><body>
+			<div class="result">
+				<a class="result__a" href="https://www.reddit.com/r/golang/comments/abc123/tui_frameworks/">Best Go TUI frameworks?</a>
+				<a class="result__snippet">Comparing Bubble Tea and tview for local tools.</a>
+			</div>
+			<div class="result">
+				<a class="result__a" href="https://www.reddit.com/r/selfhosted/comments/def456/searxng/">SearXNG setup notes</a>
+				<a class="result__snippet">Docker tips and rate limits.</a>
+			</div>
+		</body></html>`))
+	}))
+	defer ddgSrv.Close()
+
+	missingRunner := &mockRunner{
+		lookPathFn: func(file string) (string, error) {
+			return "", exec.ErrNotFound
+		},
+	}
+	adapter := NewRedditLocalAdapter(config.Default().Adapters, missingRunner)
+	adapter.Client = ddgSrv.Client()
+	adapter.FallbackBaseURL = ddgSrv.URL
+
+	var sources []model.Source
+	st, err := adapter.Search(
+		context.Background(),
+		model.SearchRequest{Query: "go tui", Mode: model.ModeQuick},
+		model.DefaultModeLimits(model.ModeQuick),
+		func(ev model.AdapterEvent) {
+			if ev.Source != nil {
+				sources = append(sources, *ev.Source)
+			}
+		},
+	)
+	if err != nil {
+		t.Fatalf("expected non-blocking fallback with nil error, got %v", err)
+	}
+	if IsBlockError(err) {
+		t.Fatal("fallback must not return Block error")
+	}
+	if seenQuery != "site:reddit.com go tui" {
+		t.Fatalf("expected query %q, got %q", "site:reddit.com go tui", seenQuery)
+	}
+	if st.State != model.ProviderPartial || st.AdapterBackend != "ddg_reddit_fallback" || st.AvailabilityClass != model.AvailabilityBestEffort {
+		t.Fatalf("unexpected fallback status: %+v", st)
+	}
+	if st.DegradedReason == nil || !strings.Contains(*st.DegradedReason, "site:reddit.com") {
+		t.Fatalf("expected honest degraded reason, got %v", st.DegradedReason)
+	}
+	if len(sources) != 2 {
+		t.Fatalf("expected 2 fallback sources, got %d", len(sources))
+	}
+	s0 := sources[0]
+	if s0.Provider != model.ProviderReddit || s0.AdapterSlug != redditLocalSlug || s0.AdapterBackend != "ddg_reddit_fallback" {
+		t.Errorf("unexpected source attribution: %+v", s0)
+	}
+	if s0.EvidenceKind != model.EvidenceKindRedditPost || s0.EvidenceLabel != model.EvidenceCommunityAnecdote {
+		t.Errorf("unexpected evidence kind/label: %+v", s0)
+	}
+	if s0.Community == nil || *s0.Community != "r/golang" {
+		t.Errorf("expected community r/golang, got %v", s0.Community)
+	}
+	if sources[1].Community == nil || *sources[1].Community != "r/selfhosted" {
+		t.Errorf("expected community r/selfhosted, got %v", sources[1].Community)
 	}
 }

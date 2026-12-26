@@ -5,7 +5,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
 	"os/exec"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -16,18 +18,24 @@ import (
 )
 
 const (
-	redditLocalSlug = "reddit_local"
-	defaultReddrix  = "reddrix"
+	redditLocalSlug   = "reddit_local"
+	defaultReddrix    = "reddrix"
+	ddgRedditFallback = "ddg_reddit_fallback"
 )
+
+var redditSubredditURLPattern = regexp.MustCompile(`(?i)/r/([A-Za-z0-9_]+)(?:/|$|\?)`)
 
 // RedditLocalAdapter invokes the optional external `reddrix` helper CLI via CommandRunner
 // (no shell interpolation). Reddit retrieval is explicitly best_effort (BR-2, BR-5).
 type RedditLocalAdapter struct {
-	Binary  string
-	Stealth string // adaptive (default) | false | true — never silently escalated to true
-	Runner  CommandRunner
-	Timeout time.Duration
-	Now     func() time.Time
+	Binary          string
+	Stealth         string // adaptive (default) | false | true — never silently escalated to true
+	Runner          CommandRunner
+	Client          *http.Client // used when falling back to SearchDDGFallback
+	FallbackBaseURL string       // optional override for DuckDuckGo fallback (used in tests)
+	DisableFallback bool         // disables DuckDuckGo site:reddit.com fallback when reddrix is missing
+	Timeout         time.Duration
+	Now             func() time.Time
 }
 
 // NewRedditLocalAdapter constructs a RedditLocalAdapter defaulting stealth to "adaptive" (BR-5).
@@ -157,10 +165,52 @@ func (a *RedditLocalAdapter) Search(ctx context.Context, req model.SearchRequest
 	if bin == "" {
 		bin = defaultReddrix
 	}
-	if _, err := a.Runner.LookPath(bin); err != nil {
+	fallback := func(reason string, err error) (model.ProviderStatus, error) {
+		if !a.DisableFallback && ctx.Err() == nil {
+			fbQuery := "site:reddit.com " + req.Query
+			fbSources, fbErr := SearchDDGFallback(ctx, a.Client, a.FallbackBaseURL, fbQuery, maxPosts)
+			status.ElapsedMS = time.Since(start).Milliseconds()
+			if fbErr == nil {
+				for i := range fbSources {
+					src := fbSources[i]
+					src.Provider = model.ProviderReddit
+					src.AdapterSlug = redditLocalSlug
+					src.AdapterBackend = ddgRedditFallback
+					src.AdapterVersion = strPtr(VersionRedditLocal)
+					src.AvailabilityClass = model.AvailabilityBestEffort
+					src.EvidenceKind = model.EvidenceKindRedditPost
+					src.EvidenceLabel = model.EvidenceCommunityAnecdote
+					if m := redditSubredditURLPattern.FindStringSubmatch(src.CanonicalURL); len(m) == 2 {
+						src.Community = strPtr("r/" + m[1])
+					}
+					fbSources[i] = src
+					if emit != nil {
+						s := src
+						emit(model.AdapterEvent{Source: &s})
+					}
+				}
+				status.AdapterBackend = ddgRedditFallback
+				status.AvailabilityClass = model.AvailabilityBestEffort
+				status.State = model.ProviderPartial
+				status.ResultCount = len(fbSources)
+				status.DegradedReason = strPtr(reason + " — used DuckDuckGo site:reddit.com fallback")
+				status.FiltersApplied["fallback"] = ddgRedditFallback
+				if emit != nil {
+					emit(model.AdapterEvent{Status: &status})
+				}
+				return status, nil
+			}
+			status.State = model.ProviderDegraded
+			status.ErrorCode = strPtr(errorCode(fbErr))
+			status.DegradedReason = strPtr(reason + "; DuckDuckGo site:reddit.com fallback failed: " + fbErr.Error())
+			if emit != nil {
+				emit(model.AdapterEvent{Status: &status})
+			}
+			return status, fbErr
+		}
 		tErr := &TypedAdapterError{
 			Code:      "init_failed",
-			Message:   "optional external helper 'reddrix' is not installed on PATH; Reddit is best_effort",
+			Message:   reason + "; Reddit is best_effort",
 			Block:     true,
 			Retryable: false,
 			Err:       err,
@@ -173,6 +223,9 @@ func (a *RedditLocalAdapter) Search(ctx context.Context, req model.SearchRequest
 			emit(model.AdapterEvent{Status: &status})
 		}
 		return status, tErr
+	}
+	if _, err := a.Runner.LookPath(bin); err != nil {
+		return fallback("reddrix not installed", err)
 	}
 
 	args := []string{
@@ -194,6 +247,13 @@ func (a *RedditLocalAdapter) Search(ctx context.Context, req model.SearchRequest
 	raw, err := a.Runner.Run(reqCtx, bin, args...)
 	status.ElapsedMS = time.Since(start).Milliseconds()
 	if err != nil {
+		// The PyPI installer-only CLI rejects "search" locally. Only fall
+		// back on this usage error, never on a provider block or timeout.
+		var exitErr *exec.ExitError
+		if errors.As(err, &exitErr) && exitErr.ExitCode() == 2 &&
+			strings.Contains(string(exitErr.Stderr), "invalid choice: 'search' (choose from 'install')") {
+			return fallback("installed reddrix CLI lacks search", err)
+		}
 		tErr := classifyReddrixError(err, raw, reqCtx.Err())
 		status.ErrorCode = strPtr(tErr.Code)
 		status.DegradedReason = strPtr(tErr.Message)
@@ -375,6 +435,11 @@ func parseReddrixPayload(raw []byte, backend string, maxPosts, maxComments, comm
 		}
 	}
 
+	sources, skipped := normalizeReddit(out, backend, maxPosts, maxComments, commentsPerPost, maxDepth, retrievedAt)
+	return sources, skipped, nil
+}
+
+func normalizeReddit(out reddrixOutput, backend string, maxPosts, maxComments, commentsPerPost, maxDepth int, retrievedAt time.Time) ([]model.Source, int) {
 	scope := security.DefaultLivePermissionScope()
 	version := VersionRedditLocal
 	sources := make([]model.Source, 0, len(out.Posts))
@@ -571,7 +636,7 @@ func parseReddrixPayload(raw []byte, backend string, maxPosts, maxComments, comm
 		addComment(c, c.RootID, c.Subreddit, "", 1, nil)
 	}
 
-	return sources, skipped, nil
+	return sources, skipped
 }
 
 func classifyReddrixError(err error, stdout []byte, ctxErr error) *TypedAdapterError {

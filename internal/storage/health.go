@@ -108,21 +108,22 @@ func (cb *CircuitBreaker) Allow(slug, backend string, now time.Time) (allowed bo
 	}
 }
 
-// RecordSuccess resets consecutive_failures to 0, closes the circuit, clears cooldown_until,
-// and updates last_success_at for (slug, backend).
+// RecordSuccess resets consecutive_failures to 0, closes the circuit, clears cooldown_until
+// and last_error_code, and updates last_success_at for (slug, backend).
 func (cb *CircuitBreaker) RecordSuccess(slug, backend string, now time.Time) error {
 	if now.IsZero() {
 		now = time.Now().UTC()
 	}
 	ts := formatTime(now)
 	_, err := cb.db.sql.Exec(
-		`INSERT INTO adapter_health (adapter_slug, backend, last_success_at, consecutive_failures, circuit_state, cooldown_until)
-		 VALUES (?, ?, ?, 0, ?, NULL)
+		`INSERT INTO adapter_health (adapter_slug, backend, last_success_at, consecutive_failures, circuit_state, cooldown_until, last_error_code)
+		 VALUES (?, ?, ?, 0, ?, NULL, NULL)
 		 ON CONFLICT(adapter_slug, backend) DO UPDATE SET
 			last_success_at = excluded.last_success_at,
 			consecutive_failures = 0,
 			circuit_state = excluded.circuit_state,
-			cooldown_until = NULL`,
+			cooldown_until = NULL,
+			last_error_code = NULL`,
 		slug, backend, ts, string(model.CircuitClosed),
 	)
 	if err != nil {

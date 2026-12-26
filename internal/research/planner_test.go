@@ -1,6 +1,7 @@
 package research
 
 import (
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -54,14 +55,33 @@ func TestPlanValidationAndDefaults(t *testing.T) {
 	if plan.EstimatedCost != model.ZeroUSD || plan.CostState != model.CostZeroLocal {
 		t.Fatalf("expected $0.00 zero_local cost, got %s (%s)", plan.EstimatedCost, plan.CostState)
 	}
-	if plan.EffectiveTrendKeyword == "" {
-		t.Fatal("expected derived trend keyword hint")
-	}
-	if strings.Contains(strings.ToLower(plan.EffectiveTrendKeyword), "should") {
-		t.Fatalf("expected stopword removed from trend keyword hint, got %q", plan.EffectiveTrendKeyword)
+	if slices.Contains(plan.AllowedProviders, model.ProviderTopicTrends) || plan.Request.TrendKeyword != nil || plan.EffectiveTrendKeyword != "" {
+		t.Fatal("ordinary questions must not request Trends or derive a keyword")
 	}
 	if plan.Request.Limits.RedditDistinctPosts != 10 || plan.Request.Limits.MaxEvidenceGroups != 18 {
 		t.Fatalf("unexpected Quick limits: %+v", plan.Request.Limits)
+	}
+}
+
+func TestTrendsRequiresOptIn(t *testing.T) {
+	cfg := config.Default()
+	cfg.Trends.TopicReportEnabled = true
+	req := model.SearchRequest{Query: "Which Go TUI framework should I use?", Mode: model.ModeDeep}
+	plan, err := Plan(req, cfg, security.DefaultPolicy())
+	if err != nil || slices.Contains(plan.AllowedProviders, model.ProviderTopicTrends) || plan.Request.TrendKeyword != nil {
+		t.Fatalf("unexpected deep search providers: %v, %v", plan.AllowedProviders, err)
+	}
+	req.Providers = []model.Provider{model.ProviderTopicTrends}
+	plan, err = Plan(req, cfg, security.DefaultPolicy())
+	if err != nil || plan.EffectiveTrendKeyword == "" || strings.Contains(strings.ToLower(plan.EffectiveTrendKeyword), "should") {
+		t.Fatalf("explicit Trends selection should derive a sanitized keyword, got %q, %v", plan.EffectiveTrendKeyword, err)
+	}
+	req.Providers = []model.Provider{model.ProviderGoogle}
+	kw := "Go TUI"
+	req.TrendKeyword = &kw
+	plan, err = Plan(req, cfg, security.DefaultPolicy())
+	if err != nil || plan.Request.TrendKeyword != nil || slices.Contains(plan.AllowedProviders, model.ProviderTopicTrends) {
+		t.Fatalf("explicit sources must be respected, got %v, %v", plan.AllowedProviders, err)
 	}
 }
 
@@ -91,7 +111,7 @@ func TestPlanDeepModeAndExplicitTrendKeyword(t *testing.T) {
 	if plan.SynthesisDeadline > 20*time.Second {
 		t.Fatalf("synthesis deadline exceeded 20s: %v", plan.SynthesisDeadline)
 	}
-	if plan.EffectiveTrendKeyword != "Bubble Tea" {
+	if !slices.Contains(plan.AllowedProviders, model.ProviderTopicTrends) || plan.EffectiveTrendKeyword != "Bubble Tea" {
 		t.Fatalf("expected sanitized explicit trend keyword 'Bubble Tea', got %q", plan.EffectiveTrendKeyword)
 	}
 	if plan.Request.Limits.RedditDistinctPosts != 25 || plan.Request.Limits.RedditEnrichmentPosts != 5 || plan.Request.Limits.MaxEvidenceGroups != 24 {

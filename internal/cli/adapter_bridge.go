@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"os"
 	"os/exec"
+	"sort"
 	"strings"
 	"time"
 
@@ -18,6 +19,8 @@ import (
 	"github.com/mayankdev-oss/fusion/internal/security"
 	"github.com/mayankdev-oss/fusion/internal/storage"
 )
+
+import "context"
 
 // Compile-time assertions confirming upstream packages directly satisfy research interfaces.
 var (
@@ -114,12 +117,12 @@ type DoctorReport struct {
 
 // HealthReport aggregates health/circuit/manifest/smoke output for text or JSON rendering.
 type HealthReport struct {
-	DBPath            string                       `json:"db_path"`
-	FailureThreshold  int                          `json:"failure_threshold"`
-	Alerts            []string                     `json:"alerts,omitempty"`
-	AdapterHealth     []model.AdapterHealth        `json:"adapter_health"`
-	Manifest          []model.AdapterManifestEntry `json:"manifest"`
-	RecentSmokeTests  []model.SmokeTestRun         `json:"recent_smoke_tests"`
+	DBPath           string                       `json:"db_path"`
+	FailureThreshold int                          `json:"failure_threshold"`
+	Alerts           []string                     `json:"alerts,omitempty"`
+	AdapterHealth    []model.AdapterHealth        `json:"adapter_health"`
+	Manifest         []model.AdapterManifestEntry `json:"manifest"`
+	RecentSmokeTests []model.SmokeTestRun         `json:"recent_smoke_tests"`
 }
 
 func loadConfigAndPolicy(configPath string, demo bool) (config.Config, *security.Policy, bool, error) {
@@ -194,6 +197,21 @@ func parseProvidersCSV(raw string) ([]model.Provider, error) {
 	return out, nil
 }
 
+// Initial searches use only enabled providers. Explicit requests still go
+// through the planner so policy denials are visible to the caller.
+func initialProviders(cfg config.Config, policy *security.Policy) []model.Provider {
+	var enabled []model.Provider
+	for _, p := range research.SearchProviders(false) {
+		if p == model.ProviderReddit && cfg.Adapters.RedditBackend == config.RedditBackendOAuth && (!cfg.Permissions[p].Collect || !providers.RedditOAuthConfigured()) {
+			continue
+		}
+		if policy.Allowed(p, security.ScopeCollect) {
+			enabled = append(enabled, p)
+		}
+	}
+	return enabled
+}
+
 func buildRegistry(cfg config.Config, demo bool, scenario providers.DemoScenario, client *http.Client) *providers.Registry {
 	if demo {
 		return providers.BuildDemoRegistryWithScenario(scenario)
@@ -229,7 +247,7 @@ func checkOptionalHelpers() []HelperStatus {
 		{
 			Name:    "reddrix",
 			Adapter: "reddit_local",
-			Note:    "optional external Reddit helper (best_effort; stealth=adaptive default)",
+			Note:    "requires a search-capable CLI. The PyPI installer alone cannot search Reddit.",
 		},
 		{
 			Name:    "trendspyg",
@@ -248,6 +266,16 @@ func checkOptionalHelpers() []HelperStatus {
 }
 
 func recordSmokeHealth(cb *storage.CircuitBreaker, meta model.AdapterMeta, run model.SmokeTestRun, checkErr error, now time.Time) (model.AdapterHealth, bool) {
+	// The RSS probe says nothing about the Explore circuit.
+	if run.Backend != "" {
+		meta.Backend = run.Backend
+	}
+	if run.Result == "partial" && checkErr == nil {
+		if h, err := cb.GetHealth(meta.Slug, meta.Backend); err == nil {
+			return h, cb.NeedsAlert(h)
+		}
+		return model.AdapterHealth{AdapterSlug: meta.Slug, Backend: meta.Backend, CircuitState: model.CircuitClosed}, false
+	}
 	if run.Result == "ok" && checkErr == nil {
 		if err := cb.RecordSuccess(meta.Slug, meta.Backend, now); err == nil {
 			if h, gErr := cb.GetHealth(meta.Slug, meta.Backend); gErr == nil {
@@ -289,6 +317,8 @@ func classifyDoctorLabel(meta model.AdapterMeta, run model.SmokeTestRun, checkEr
 		return "missing optional Python helper"
 	case run.Result == "ok" && checkErr == nil:
 		return string(meta.AvailabilityClass)
+	case run.Result == "partial":
+		return fmt.Sprintf("%s (partial)", meta.AvailabilityClass)
 	default:
 		return fmt.Sprintf("%s (fail)", meta.AvailabilityClass)
 	}
@@ -311,9 +341,29 @@ func decodeSearchMetadata(raw string) SearchMetadata {
 	return meta
 }
 
+// Evidence limits apply to inference, not browsing and authorized exports.
+func browseIDs(byID map[string]model.Source) []string {
+	ids := make([]string, 0, len(byID))
+	for id := range byID {
+		ids = append(ids, id)
+	}
+	sort.Slice(ids, func(i, j int) bool {
+		a, b := ids[i], ids[j]
+		if a != "" && b != "" && a[0] == b[0] && len(a) != len(b) {
+			return len(a) < len(b)
+		}
+		return a < b
+	})
+	return ids
+}
+
 func reconstructSnapshot(rec model.SearchRecord, meta SearchMetadata, sources []model.Source) (model.EvidenceSnapshot, map[string]model.Source) {
 	byID := make(map[string]model.Source, len(sources))
 	for _, s := range sources {
+		// Clean older Google page captures on read, leaving stored rows intact.
+		if s.IsGoogleAIAnswer() {
+			s.BodyExcerpt = providers.CleanGoogleAIAnswer(s.BodyExcerpt, rec.Query)
+		}
 		byID[s.ID] = s
 	}
 
@@ -325,12 +375,16 @@ func reconstructSnapshot(rec model.SearchRecord, meta SearchMetadata, sources []
 			}
 		}
 	}
-	if len(orderedIDs) == 0 {
+	if len(meta.SourceIDs) == 0 {
 		for _, s := range sources {
 			orderedIDs = append(orderedIDs, s.ID)
 		}
 	}
 
+	selected := make([]model.Source, 0, len(orderedIDs))
+	for _, id := range orderedIDs {
+		selected = append(selected, byID[id])
+	}
 	genAt := meta.GeneratedAt
 	if genAt.IsZero() {
 		genAt = rec.CreatedAt
@@ -347,7 +401,7 @@ func reconstructSnapshot(rec model.SearchRecord, meta SearchMetadata, sources []
 		SearchID:           rec.ID,
 		SnapshotHash:       meta.SnapshotHash,
 		SourceIDs:          orderedIDs,
-		SourcesForModel:    sources,
+		SourcesForModel:    selected,
 		ProviderStatuses:   statuses,
 		DegradedProviders:  degraded,
 		TopicTrendSourceID: meta.TopicTrendSourceID,
@@ -367,6 +421,18 @@ func extractLocalModelNotice(r *model.Report) string {
 		}
 	}
 	return ""
+}
+
+func canCacheReportEvidence(snap model.EvidenceSnapshot, demo bool) bool {
+	if demo {
+		return true
+	}
+	for _, src := range snap.SourcesForModel {
+		if !src.IsDemo && !src.PermissionScope.Cache {
+			return false
+		}
+	}
+	return len(snap.SourcesForModel) > 0
 }
 
 func canCacheSnapshot(sources map[string]model.Source, demo bool) bool {
@@ -390,4 +456,94 @@ func parseUUIDString(raw string) (uuid.UUID, error) {
 		return uuid.Nil, fmt.Errorf("invalid search ID %q: %w", raw, err)
 	}
 	return id, nil
+}
+
+// applyAuthorizedInferenceScope grants InferenceGroq on retrieved sources only
+// when the user explicitly confirmed Groq AND the effective Policy authorizes that provider.
+func applyAuthorizedInferenceScope(sources []model.Source, byID map[string]model.Source, policy *security.Policy, groqConfirmed bool) {
+	if !groqConfirmed || policy == nil {
+		return
+	}
+	for i := range sources {
+		if policy.Allowed(sources[i].Provider, security.ScopeInferenceGroq) {
+			sources[i].PermissionScope.InferenceGroq = true
+		}
+	}
+	for id, s := range byID {
+		if policy.Allowed(s.Provider, security.ScopeInferenceGroq) {
+			s.PermissionScope.InferenceGroq = true
+			byID[id] = s
+		}
+	}
+}
+
+// wrapAdaptersForGroq wraps an AdapterLookup so emitted sources carry InferenceGroq=true
+// during Orchestrator.Run when (and only when) the user explicitly confirmed Groq and policy allows it.
+func wrapAdaptersForGroq(lookup research.AdapterLookup, policy *security.Policy, groqConfirmed bool) research.AdapterLookup {
+	if lookup == nil || !groqConfirmed || policy == nil {
+		return lookup
+	}
+	return scopeAwareLookup{inner: lookup, policy: policy}
+}
+
+type scopeAwareLookup struct {
+	inner  research.AdapterLookup
+	policy *security.Policy
+}
+
+func (l scopeAwareLookup) Get(provider model.Provider) (model.Adapter, bool) {
+	a, ok := l.inner.Get(provider)
+	if !ok {
+		return nil, false
+	}
+	base := scopeAwareAdapter{inner: a, policy: l.policy}
+	if enr, ok := a.(research.ThreadEnricher); ok {
+		return scopeAwareEnricherAdapter{scopeAwareAdapter: base, enricher: enr}, true
+	}
+	return base, true
+}
+
+type scopeAwareAdapter struct {
+	inner  model.Adapter
+	policy *security.Policy
+}
+
+func (a scopeAwareAdapter) Meta() model.AdapterMeta { return a.inner.Meta() }
+
+func (a scopeAwareAdapter) HealthCheck(ctx context.Context) (model.SmokeTestRun, error) {
+	return a.inner.HealthCheck(ctx)
+}
+
+func (a scopeAwareAdapter) wrapEmit(emit func(model.AdapterEvent)) func(model.AdapterEvent) {
+	if emit == nil {
+		return nil
+	}
+	return func(ev model.AdapterEvent) {
+		if ev.Source != nil && a.policy.Allowed(ev.Source.Provider, security.ScopeInferenceGroq) {
+			cp := *ev.Source
+			cp.PermissionScope.InferenceGroq = true
+			ev.Source = &cp
+		}
+		emit(ev)
+	}
+}
+
+func (a scopeAwareAdapter) Search(ctx context.Context, req model.SearchRequest, limits model.ModeLimits, emit func(model.AdapterEvent)) (model.ProviderStatus, error) {
+	return a.inner.Search(ctx, req, limits, a.wrapEmit(emit))
+}
+
+type scopeAwareEnricherAdapter struct {
+	scopeAwareAdapter
+	enricher research.ThreadEnricher
+}
+
+func (a scopeAwareEnricherAdapter) EnrichThreads(
+	ctx context.Context,
+	req model.SearchRequest,
+	postURLs []string,
+	maxCommentsPerPost int,
+	maxDepth int,
+	emit func(model.AdapterEvent),
+) (model.ProviderStatus, error) {
+	return a.enricher.EnrichThreads(ctx, req, postURLs, maxCommentsPerPost, maxDepth, a.wrapEmit(emit))
 }

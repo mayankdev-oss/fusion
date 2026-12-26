@@ -3,6 +3,7 @@
 package config
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/url"
@@ -17,12 +18,19 @@ import (
 )
 
 const (
+	SocialBackendHNLinks  = "hn_links"
+	RedditBackendReddrix  = "reddrix"
+	RedditBackendOAuth    = "oauth"
+	RedditBackendMonid    = "monid"
 	RedditStealthAdaptive = "adaptive"
 	RedditStealthFalse    = "false"
 	RedditStealthTrue     = "true"
 
 	XBackendFxTwitter = "fxtwitter"
 	XBackendNitter    = "nitter"
+	XBackendMonid     = "monid"
+
+	DefaultMonidBaseURL = "https://api.monid.ai"
 
 	TrendsModeTrendspyg    = "trendspyg"
 	TrendsModeTrendzeistMP = "trendzeist-mcp"
@@ -32,18 +40,154 @@ const (
 // permissions, demo mode, and DB path fields. Secrets such as GROQ_API_KEY
 // are held in an unexported field and are never serialized to TOML or JSON.
 type Config struct {
-	Search      SearchConfig                             `toml:"search" json:"search"`
-	Modes       ModesConfig                              `toml:"modes" json:"modes"`
-	Adapters    AdaptersConfig                           `toml:"adapters" json:"adapters"`
-	Inference   InferenceConfig                          `toml:"inference" json:"inference"`
-	Trends      TrendsConfig                             `toml:"trends" json:"trends"`
-	Health      HealthConfig                             `toml:"health" json:"health"`
-	Budget      BudgetConfig                             `toml:"budget" json:"budget"`
-	Permissions map[model.Provider]model.PermissionScope `toml:"permissions,omitempty" json:"permissions,omitempty"`
-	Demo        bool                                     `toml:"demo" json:"demo"`
-	DBPath      string                                   `toml:"db_path" json:"db_path"`
+	Search         SearchConfig                             `toml:"search" json:"search"`
+	Modes          ModesConfig                              `toml:"modes" json:"modes"`
+	Adapters       AdaptersConfig                           `toml:"adapters" json:"adapters"`
+	Inference      InferenceConfig                          `toml:"inference" json:"inference"`
+	Trends         TrendsConfig                             `toml:"trends" json:"trends"`
+	Health         HealthConfig                             `toml:"health" json:"health"`
+	Budget         BudgetConfig                             `toml:"budget" json:"budget"`
+	Permissions    map[model.Provider]model.PermissionScope `toml:"permissions,omitempty" json:"permissions,omitempty"`
+	Demo           bool                                     `toml:"demo" json:"demo"`
+	DBPath         string                                   `toml:"db_path" json:"db_path"`
+	SetupCompleted bool                                     `toml:"setup_completed" json:"setup_completed"`
+	MonidPrompted  bool                                     `toml:"monid_prompted" json:"monid_prompted"`
 
-	groqAPIKey string
+	BrowserlessPrompted bool `toml:"browserless_prompted" json:"browserless_prompted"`
+	browserlessAPIKey   string
+	groqAPIKey          string
+	monidAPIKey         string
+}
+
+// DefaultDir returns the default fusion user configuration directory (~/.fusion),
+// falling back to ".fusion" if the user home directory cannot be determined.
+func DefaultDir() string {
+	home, err := os.UserHomeDir()
+	if err != nil || strings.TrimSpace(home) == "" {
+		return ".fusion"
+	}
+	return filepath.Join(home, ".fusion")
+}
+
+// DefaultConfigPath returns the default TOML config path (~/.fusion/config.toml).
+func DefaultConfigPath() string {
+	return filepath.Join(DefaultDir(), "config.toml")
+}
+
+// DefaultGroqKeyPath returns the default local Groq API key path (~/.fusion/groq.key).
+func DefaultGroqKeyPath() string {
+	return filepath.Join(DefaultDir(), "groq.key")
+}
+
+// Browserless is independent of both the synthesis key and the social gateway.
+func DefaultBrowserlessKeyPath() string           { return filepath.Join(DefaultDir(), "browserless.key") }
+func (c Config) BrowserlessAPIKey() string        { return c.browserlessAPIKey }
+func (c *Config) SetBrowserlessAPIKey(key string) { c.browserlessAPIKey = strings.TrimSpace(key) }
+func SaveBrowserlessKey(path, key string) error   { return saveSecretFile(path, key, "browserless") }
+
+// PythonBrowserlessKey is for explicit import only. Never activate another
+// application's credentials just because the package is installed.
+func PythonBrowserlessKey() string {
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return ""
+	}
+	raw, err := os.ReadFile(filepath.Join(home, ".google-ai-mode-py", "config.json"))
+	if err != nil {
+		return ""
+	}
+	var saved struct {
+		Key string `json:"browserless_api_key"`
+	}
+	if json.Unmarshal(raw, &saved) != nil {
+		return ""
+	}
+	return strings.TrimSpace(saved.Key)
+}
+
+// DefaultMonidKeyPath returns the default local Monid API key path (~/.fusion/monid.key).
+func DefaultMonidKeyPath() string {
+	return filepath.Join(DefaultDir(), "monid.key")
+}
+
+// LoadMonidKey reads and trims a Monid API key from path.
+// If the file does not exist, it returns ("", nil).
+func LoadMonidKey(path string) (string, error) {
+	return loadSecretFile(path)
+}
+
+// SaveMonidKey writes a trimmed Monid API key to path atomically with 0600 permissions
+// inside a 0700 parent directory. It refuses empty keys.
+func SaveMonidKey(path, key string) error {
+	return saveSecretFile(path, key, "monid")
+}
+
+func loadSecretFile(path string) (string, error) {
+	if strings.TrimSpace(path) == "" {
+		return "", nil
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return "", nil
+		}
+		return "", err
+	}
+	return strings.TrimSpace(string(data)), nil
+}
+
+func saveSecretFile(path, key, label string) error {
+	if strings.TrimSpace(path) == "" {
+		return fmt.Errorf("%s key path must not be empty", label)
+	}
+	trimmed := strings.TrimSpace(key)
+	if trimmed == "" {
+		return fmt.Errorf("%s api key must not be empty", label)
+	}
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return fmt.Errorf("create %s key directory %q: %w", label, dir, err)
+	}
+	tmp, err := os.CreateTemp(dir, ".fusion-key-*.tmp")
+	if err != nil {
+		return fmt.Errorf("create temp %s key file: %w", label, err)
+	}
+	tmpPath := tmp.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+
+	if _, err := tmp.WriteString(trimmed + "\n"); err != nil {
+		_ = tmp.Close()
+		return fmt.Errorf("write temp %s key file: %w", label, err)
+	}
+	if err := tmp.Chmod(0o600); err != nil {
+		// Best effort on platforms that ignore POSIX mode bits (e.g. Windows).
+		_ = err
+	}
+	if err := tmp.Close(); err != nil {
+		return fmt.Errorf("close temp %s key file: %w", label, err)
+	}
+	if err := os.Rename(tmpPath, path); err != nil {
+		return fmt.Errorf("replace %s key file %q: %w", label, path, err)
+	}
+	cleanup = false
+	return nil
+}
+
+// LoadGroqKey reads and trims a Groq API key from path.
+// If the file does not exist, it returns ("", nil).
+func LoadGroqKey(path string) (string, error) {
+	return loadSecretFile(path)
+}
+
+// SaveGroqKey writes a trimmed Groq API key to path atomically with 0600 permissions
+// inside a 0700 parent directory. It refuses empty keys.
+func SaveGroqKey(path, key string) error {
+	return saveSecretFile(path, key, "groq")
 }
 
 // SearchConfig configures default query parameters ([search]).
@@ -89,12 +233,16 @@ type DeepModeConfig struct {
 type AdaptersConfig struct {
 	SearXNGURL            string   `toml:"searxng_url" json:"searxng_url"`
 	SearXNGEngines        []string `toml:"searxng_engines" json:"searxng_engines"`
+	DisableWebFallback    bool     `toml:"disable_web_fallback" json:"disable_web_fallback"`
+	RedditBackend         string   `toml:"reddit_backend" json:"reddit_backend"`
 	RedditStealth         string   `toml:"reddit_stealth" json:"reddit_stealth"`
 	XBackend              string   `toml:"x_backend" json:"x_backend"`
 	XBrowserFallback      bool     `toml:"x_browser_fallback" json:"x_browser_fallback"`
 	XNitterURL            string   `toml:"x_nitter_url" json:"x_nitter_url"`
 	TrendsMode            string   `toml:"trends_mode" json:"trends_mode"`
 	TrendsExploreFallback bool     `toml:"trends_explore_fallback" json:"trends_explore_fallback"`
+	MonidBaseURL          string   `toml:"monid_base_url" json:"monid_base_url"`
+	MonidPaidFallback     bool     `toml:"monid_paid_fallback" json:"monid_paid_fallback"`
 }
 
 // InferenceConfig mirrors [inference] in TRD §10.
@@ -172,6 +320,17 @@ func (c *Config) SetGroqAPIKey(key string) {
 	c.groqAPIKey = strings.TrimSpace(key)
 }
 
+// MonidAPIKey returns the runtime MONID_API_KEY secret (loaded from environment,
+// ~/.fusion/monid.key, or SetMonidAPIKey). It is never serialized to TOML, JSON, or logs.
+func (c Config) MonidAPIKey() string {
+	return c.monidAPIKey
+}
+
+// SetMonidAPIKey sets the runtime MONID_API_KEY secret in memory only.
+func (c *Config) SetMonidAPIKey(key string) {
+	c.monidAPIKey = strings.TrimSpace(key)
+}
+
 // Default returns the v0.3 local-first default configuration (TRD §10).
 func Default() Config {
 	return Config{
@@ -207,12 +366,15 @@ func Default() Config {
 		Adapters: AdaptersConfig{
 			SearXNGURL:            "http://127.0.0.1:8888",
 			SearXNGEngines:        []string{"google", "bing", "duckduckgo"},
+			RedditBackend:         RedditBackendReddrix,
 			RedditStealth:         RedditStealthAdaptive,
 			XBackend:              XBackendFxTwitter,
 			XBrowserFallback:      false,
 			XNitterURL:            "",
 			TrendsMode:            TrendsModeTrendspyg,
 			TrendsExploreFallback: true,
+			MonidBaseURL:          DefaultMonidBaseURL,
+			MonidPaidFallback:     true,
 		},
 		Inference: InferenceConfig{
 			Backend:             model.InferenceLocal,
@@ -309,6 +471,21 @@ func Load(path string) (Config, error) {
 	}
 
 	applyEnvOverrides(&cfg)
+	if value, ok := os.LookupEnv("BROWSERLESS_API_KEY"); ok {
+		cfg.SetBrowserlessAPIKey(value)
+	} else if value, err := loadSecretFile(DefaultBrowserlessKeyPath()); err == nil {
+		cfg.SetBrowserlessAPIKey(value)
+	}
+	if _, envSet := os.LookupEnv("GROQ_API_KEY"); !envSet {
+		if key, err := LoadGroqKey(DefaultGroqKeyPath()); err == nil && key != "" {
+			cfg.SetGroqAPIKey(key)
+		}
+	}
+	if _, envSet := os.LookupEnv("MONID_API_KEY"); !envSet {
+		if key, err := LoadMonidKey(DefaultMonidKeyPath()); err == nil && key != "" {
+			cfg.SetMonidAPIKey(key)
+		}
+	}
 
 	if err := cfg.Validate(); err != nil {
 		return Config{}, err
@@ -331,6 +508,12 @@ func applyEnvOverrides(cfg *Config) {
 	}
 	if v, ok := os.LookupEnv("GROQ_API_KEY"); ok {
 		cfg.SetGroqAPIKey(v)
+	}
+	if v, ok := os.LookupEnv("MONID_API_KEY"); ok {
+		cfg.SetMonidAPIKey(v)
+	}
+	if v, ok := os.LookupEnv("MONID_BASE_URL"); ok && strings.TrimSpace(v) != "" {
+		cfg.Adapters.MonidBaseURL = strings.TrimSpace(v)
 	}
 }
 
@@ -372,15 +555,25 @@ func (c Config) Validate() error {
 	if err := validateHTTPURLField(c.Adapters.SearXNGURL); err != nil {
 		errs = append(errs, fmt.Errorf("adapters.searxng_url: %w", err))
 	}
+	switch c.Adapters.RedditBackend {
+	case "", RedditBackendReddrix, RedditBackendOAuth, SocialBackendHNLinks, RedditBackendMonid:
+	default:
+		errs = append(errs, fmt.Errorf("adapters.reddit_backend must be reddrix, oauth, monid or hn_links"))
+	}
 	switch c.Adapters.RedditStealth {
 	case RedditStealthAdaptive, RedditStealthFalse, RedditStealthTrue:
 	default:
 		errs = append(errs, fmt.Errorf("adapters.reddit_stealth must be adaptive, false, or true, got %q", c.Adapters.RedditStealth))
 	}
 	switch c.Adapters.XBackend {
-	case XBackendFxTwitter, XBackendNitter:
+	case XBackendFxTwitter, XBackendNitter, SocialBackendHNLinks, XBackendMonid:
 	default:
-		errs = append(errs, fmt.Errorf("adapters.x_backend must be fxtwitter or nitter, got %q", c.Adapters.XBackend))
+		errs = append(errs, fmt.Errorf("adapters.x_backend must be fxtwitter, nitter, monid or hn_links, got %q", c.Adapters.XBackend))
+	}
+	if strings.TrimSpace(c.Adapters.MonidBaseURL) != "" {
+		if err := validateHTTPURLField(c.Adapters.MonidBaseURL); err != nil {
+			errs = append(errs, fmt.Errorf("adapters.monid_base_url: %w", err))
+		}
 	}
 	if c.Adapters.XBackend == XBackendNitter && strings.TrimSpace(c.Adapters.XNitterURL) == "" {
 		errs = append(errs, errors.New("adapters.x_nitter_url is required when adapters.x_backend is \"nitter\""))
@@ -467,8 +660,12 @@ func (c Config) Warnings() []string {
 	if c.Adapters.XBrowserFallback {
 		warnings = append(warnings, "adapters.x_browser_fallback is enabled; browser automation increases resource usage (BR-6)")
 	}
-	if c.Adapters.XBackend == XBackendFxTwitter && strings.TrimSpace(c.Adapters.XNitterURL) == "" {
+	xScope, configured := c.Permissions[model.ProviderX]
+	if (!configured || xScope.Collect) && c.Adapters.XBackend == XBackendFxTwitter && strings.TrimSpace(c.Adapters.XNitterURL) == "" && strings.TrimSpace(c.monidAPIKey) == "" {
 		warnings = append(warnings, "X search/thread expansion requires self-hosted Nitter; fxtwitter supports single-tweet/profile only (BR-7)")
+	}
+	if (c.Adapters.RedditBackend == RedditBackendMonid || c.Adapters.XBackend == XBackendMonid) && strings.TrimSpace(c.monidAPIKey) == "" {
+		warnings = append(warnings, "Monid backend selected but MONID_API_KEY is not set; save it to ~/.fusion/monid.key or set MONID_API_KEY")
 	}
 	return warnings
 }
@@ -541,4 +738,10 @@ func Save(path string, cfg Config) error {
 	}
 	cleanup = false
 	return nil
+}
+
+// UsesHNLinks reports whether discovery uses the Hacker News link index.
+func (a AdaptersConfig) UsesHNLinks(p model.Provider) bool {
+	return (p == model.ProviderReddit && a.RedditBackend == SocialBackendHNLinks) ||
+		(p == model.ProviderX && a.XBackend == SocialBackendHNLinks)
 }

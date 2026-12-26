@@ -43,3 +43,4 @@ Desktop.ini
 *.swp
 *.swo
 *~
+/internal/providers/python-win-amd64.zip

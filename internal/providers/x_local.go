@@ -94,7 +94,7 @@ func (a *XLocalAdapter) Meta() model.AdapterMeta {
 }
 
 // Search executes X search when a self-hosted Nitter instance is configured.
-// Without Nitter, it honestly returns ProviderUnsupportedByConfig (BR-7).
+// With FxTwitter, only an explicit single-post URL is supported (BR-7).
 func (a *XLocalAdapter) Search(ctx context.Context, req model.SearchRequest, limits model.ModeLimits, emit func(model.AdapterEvent)) (model.ProviderStatus, error) {
 	start := time.Now()
 	status := model.ProviderStatus{
@@ -113,6 +113,16 @@ func (a *XLocalAdapter) Search(ctx context.Context, req model.SearchRequest, lim
 	}
 
 	if !a.nitterConfigured() {
+		if id := xPostURLID(req.Query); a.activeBackend() == config.XBackendFxTwitter && id != "" {
+			src, st, err := a.FetchTweet(ctx, id)
+			if emit != nil {
+				if err == nil && st.State == model.ProviderOK {
+					emit(model.AdapterEvent{Source: &src})
+				}
+				emit(model.AdapterEvent{Status: &st})
+			}
+			return st, err
+		}
 		status.State = model.ProviderUnsupportedByConfig
 		status.ErrorCode = strPtr("unsupported_by_config")
 		status.DegradedReason = strPtr(xSearchUnsupportedMsg)
@@ -713,6 +723,23 @@ func (a *XLocalAdapter) HealthCheck(ctx context.Context) (model.SmokeTestRun, er
 	run.Result = "ok"
 	run.Detail = fmt.Sprintf("HTTP %d reachable (backend=%s, browser_fallback=false)", resp.StatusCode, a.activeBackend())
 	return run, nil
+}
+
+var xPostPath = regexp.MustCompile("(?i)^/(?:[a-z0-9_]+|i/web)/status/([0-9]{5,25})/?$")
+
+// Do not treat numeric queries, arbitrary hosts or mentions inside a query as lookups.
+func xPostURLID(query string) string {
+	u, err := url.Parse(strings.TrimSpace(query))
+	if err != nil || u.User != nil || (u.Scheme != "https" && u.Scheme != "http") {
+		return ""
+	}
+	switch strings.ToLower(u.Host) {
+	case "x.com", "www.x.com", "mobile.x.com", "twitter.com", "www.twitter.com", "mobile.twitter.com":
+		if m := xPostPath.FindStringSubmatch(u.EscapedPath()); len(m) == 2 {
+			return m[1]
+		}
+	}
+	return ""
 }
 
 func extractTweetID(raw string) string {

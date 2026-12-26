@@ -8,7 +8,6 @@ import (
 	"github.com/mayankdev-oss/fusion/internal/model"
 	"github.com/mayankdev-oss/fusion/internal/research"
 	"github.com/mayankdev-oss/fusion/internal/security"
-	"github.com/mayankdev-oss/fusion/internal/ui"
 )
 
 func sanitize(s string) string {
@@ -27,34 +26,15 @@ func formatUsage() string {
 	b.WriteString("  history  [--limit 20] [--config path] [--json]\n")
 	b.WriteString("  export   <search-id> [--format markdown|json] [--out path] [--config path]\n")
 	b.WriteString("  resynth  <search-id> --groq --confirm-groq [--format markdown|json] [--config path]\n")
-	b.WriteString("  health   [--config path] [--json]\n")
+	b.WriteString("  health   [--reset] [--config path] [--json]\n")
 	b.WriteString("  cache    <purge|clear|clear-history> [--config path]\n")
+	b.WriteString("  update   [--config path]\n")
 	b.WriteString("  version\n\n")
-	b.WriteString("Demo quickstart:\n")
+	b.WriteString("Quickstart:\n")
+	b.WriteString("  fusion                        # launch interactive TUI (live, zero synthetic data)\n")
+	b.WriteString("  fusion --demo                 # launch interactive TUI in explicit demo mode\n")
 	b.WriteString("  fusion doctor --local --demo\n")
 	b.WriteString("  fusion search --demo \"Go TUI frameworks\"\n")
-	return b.String()
-}
-
-func formatTUIPendingNotice(demoFlag bool) string {
-	var b strings.Builder
-	b.WriteString("fusion (v0.3 core)\n")
-	b.WriteString("Status: " + ui.ErrTUIPendingReference.Error() + "\n\n")
-	b.WriteString("Available CLI commands:\n")
-	b.WriteString("  fusion doctor --local [--demo]\n")
-	b.WriteString("  fusion search [--demo] \"<query>\"\n")
-	b.WriteString("  fusion trends [--geo IN] [--demo]\n")
-	b.WriteString("  fusion history\n")
-	b.WriteString("  fusion export <search-id> [--format markdown|json]\n")
-	b.WriteString("  fusion resynth <search-id> --groq --confirm-groq\n")
-	b.WriteString("  fusion health\n")
-	b.WriteString("  fusion cache <purge|clear|clear-history>\n")
-	if demoFlag {
-		b.WriteString("\nDemo flag detected without a subcommand. Run:\n")
-		b.WriteString("  fusion search --demo \"Go TUI frameworks\"\n")
-		b.WriteString("  fusion doctor --local --demo\n")
-		b.WriteString("  fusion trends --demo\n")
-	}
 	return b.String()
 }
 
@@ -152,10 +132,17 @@ func formatSearchText(res research.ResearchResult, policy *security.Policy) stri
 	)
 	fmt.Fprintf(&b, "Snapshot: %s | Sources: %d | Elapsed: %dms\n\n",
 		res.Snapshot.SnapshotHash,
-		len(res.Snapshot.SourceIDs),
+		len(res.SourcesByID),
 		res.ElapsedMS,
 	)
 
+	for _, id := range browseIDs(res.SourcesByID) {
+		src := res.SourcesByID[id]
+		if src.IsGoogleAIAnswer() && policy.AllowedForSource(src, security.ScopeDisplay) {
+			fmt.Fprintf(&b, "Google AI Mode [%s]\n%s\n\n", id, sanitize(src.BodyExcerpt))
+			break
+		}
+	}
 	if res.Report != nil {
 		r := res.Report
 		fmt.Fprintf(&b, "Short Answer:\n  %s%s\n\n", sanitize(r.ShortAnswer.Text), formatInlineCitations(r.ShortAnswer.CitationIDs))
@@ -180,12 +167,13 @@ func formatSearchText(res research.ResearchResult, policy *security.Policy) stri
 		}
 		b.WriteString("\n")
 
-		fmt.Fprintf(&b, "Trend Context (%s):\n  %s%s\n\n",
-			r.TrendContext.Status,
-			sanitize(r.TrendContext.Text),
-			formatInlineCitations(r.TrendContext.CitationIDs),
-		)
-
+		if r.TrendContext.Status != model.TrendContextNotRequested {
+			fmt.Fprintf(&b, "Trend Context (%s):\n  %s%s\n\n",
+				r.TrendContext.Status,
+				sanitize(r.TrendContext.Text),
+				formatInlineCitations(r.TrendContext.CitationIDs),
+			)
+		}
 		b.WriteString("Limitations:\n")
 		if len(r.Limitations) == 0 {
 			b.WriteString("  - None reported.\n")
@@ -208,7 +196,7 @@ func formatSearchText(res research.ResearchResult, policy *security.Policy) stri
 
 	b.WriteString("Sources:\n")
 	shown := 0
-	for _, id := range res.Snapshot.SourceIDs {
+	for _, id := range browseIDs(res.SourcesByID) {
 		src, ok := res.SourcesByID[id]
 		if !ok || !policy.AllowedForSource(src, security.ScopeDisplay) {
 			continue
@@ -218,8 +206,18 @@ func formatSearchText(res research.ResearchResult, policy *security.Policy) stri
 		if src.Title != nil && strings.TrimSpace(*src.Title) != "" {
 			title = sanitize(*src.Title)
 		}
+		if title == "(untitled)" && src.BodyExcerpt != "" {
+			title = sanitize(src.BodyExcerpt)
+		}
+		provider := string(src.Provider)
+		if src.Upstream != nil && (src.Provider == model.ProviderReddit || src.Provider == model.ProviderX) {
+			provider += " via " + sanitize(*src.Upstream)
+		}
+		if src.Provider == model.ProviderGoogle && src.Upstream != nil {
+			provider = "web via " + sanitize(*src.Upstream)
+		}
 		fmt.Fprintf(&b, "  [%s] (%s | %s | %s) %s\n",
-			src.ID, src.Provider, src.EvidenceKind, src.AvailabilityClass, title)
+			src.ID, provider, src.EvidenceKind, src.AvailabilityClass, title)
 		if src.CanonicalURL != "" {
 			fmt.Fprintf(&b, "        %s (%s)\n", sanitize(src.CanonicalURL), src.LinkKind)
 		}
@@ -237,7 +235,7 @@ func formatInlineCitations(ids []string) string {
 	return " [" + strings.Join(ids, ", ") + "]"
 }
 
-func formatTrendsText(items []model.TrendingNowItem, geo string, fetchedAt time.Time, stale bool, fromCache bool) string {
+func formatTrendsText(items []model.TrendingNowItem, geo string, fetchedAt time.Time, stale bool, fromCache bool, demo bool) string {
 	var b strings.Builder
 	freshLabel := "fresh"
 	if stale {
@@ -250,6 +248,9 @@ func formatTrendsText(items []model.TrendingNowItem, geo string, fetchedAt time.
 		freshLabel,
 		fetchedAt.UTC().Format(time.RFC3339),
 	)
+	if !demo {
+		b.WriteString("Data source: Google Trends\n")
+	}
 	if len(items) == 0 {
 		b.WriteString("No trending items returned.\n")
 		return b.String()

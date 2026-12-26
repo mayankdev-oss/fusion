@@ -13,6 +13,7 @@ import (
 
 // ExportPayload is the permission-gated JSON export structure (PRD P-13, TRD §8).
 type ExportPayload struct {
+	Attribution        []string               `json:"attribution,omitempty"`
 	SearchID           string                 `json:"search_id"`
 	SnapshotHash       string                 `json:"snapshot_hash"`
 	GeneratedAt        time.Time              `json:"generated_at"`
@@ -27,6 +28,7 @@ type ExportPayload struct {
 
 // ExportSourceRef holds attributed, permission-checked reference metadata for export.
 type ExportSourceRef struct {
+	Upstream          *string                 `json:"upstream,omitempty"`
 	ID                string                  `json:"id"`
 	Provider          model.Provider          `json:"provider"`
 	AdapterSlug       string                  `json:"adapter_slug"`
@@ -61,6 +63,9 @@ func ExportMarkdown(
 	fmt.Fprintf(&b, "- **Snapshot Hash:** `%s`\n", payload.SnapshotHash)
 	fmt.Fprintf(&b, "- **Generated At:** %s\n", payload.GeneratedAt.UTC().Format(time.RFC3339))
 	fmt.Fprintf(&b, "- **Coverage:** %s\n", payload.Coverage)
+	for _, note := range payload.Attribution {
+		fmt.Fprintf(&b, "- %s\n", note)
+	}
 	if payload.OmittedSourceCount > 0 {
 		fmt.Fprintf(&b, "- **Omitted Sources (export denied):** %d\n", payload.OmittedSourceCount)
 	}
@@ -99,10 +104,11 @@ func ExportMarkdown(
 			b.WriteString("\n")
 		}
 
-		b.WriteString("## Trend Context\n\n")
-		fmt.Fprintf(&b, "**Status:** `%s`\n\n", r.TrendContext.Status)
-		fmt.Fprintf(&b, "%s%s\n\n", security.SanitizeTerminal(r.TrendContext.Text), formatCitationsMD(r.TrendContext.CitationIDs))
-
+		if r.TrendContext.Status != model.TrendContextNotRequested {
+			b.WriteString("## Trend Context\n\n")
+			fmt.Fprintf(&b, "**Status:** `%s`\n\n", r.TrendContext.Status)
+			fmt.Fprintf(&b, "%s%s\n\n", security.SanitizeTerminal(r.TrendContext.Text), formatCitationsMD(r.TrendContext.CitationIDs))
+		}
 		b.WriteString("## Limitations\n\n")
 		if len(r.Limitations) == 0 {
 			b.WriteString("- None reported.\n\n")
@@ -148,6 +154,9 @@ func ExportMarkdown(
 				ver = " v" + *s.AdapterVersion
 			}
 			linkNote := ""
+			if s.Upstream != nil {
+				linkNote = " via " + security.SanitizeTerminal(*s.Upstream)
+			}
 			if s.LinkKind == model.LinkConstructedTrendsExplore {
 				linkNote = " [constructed Trends Explore link]"
 			}
@@ -229,6 +238,7 @@ func buildExportPayload(
 			titlePtr = &t
 		}
 		refs = append(refs, ExportSourceRef{
+			Upstream:          copyStrPtr(src.Upstream),
 			ID:                src.ID,
 			Provider:          src.Provider,
 			AdapterSlug:       src.AdapterSlug,
@@ -270,7 +280,20 @@ func buildExportPayload(
 	statuses := make([]model.ProviderStatus, len(snapshot.ProviderStatuses))
 	copy(statuses, snapshot.ProviderStatuses)
 
+	var attribution []string
+	var mwmbl, trends bool
+	for _, ref := range refs {
+		if !mwmbl && ref.Upstream != nil && strings.EqualFold(*ref.Upstream, "mwmbl") {
+			attribution = append(attribution, "Search metadata via Mwmbl (https://mwmbl.org), CC BY-NC-SA 4.0 (https://creativecommons.org/licenses/by-nc-sa/4.0/). Snippets may be shortened. Linked content retains its own rights.")
+			mwmbl = true
+		}
+		if !trends && ref.Provider == model.ProviderTopicTrends && !sourcesByID[ref.ID].IsDemo {
+			attribution = append(attribution, "Relative search interest from Google Trends (https://trends.google.com).")
+			trends = true
+		}
+	}
 	return ExportPayload{
+		Attribution:        attribution,
 		SearchID:           snapshot.SearchID.String(),
 		SnapshotHash:       snapshot.SnapshotHash,
 		GeneratedAt:        snapshot.GeneratedAt,

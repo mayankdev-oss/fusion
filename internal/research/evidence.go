@@ -91,10 +91,14 @@ func FormatTrendSummary(trend *model.TopicTrendReport, maxPoints int) string {
 	}
 
 	var b strings.Builder
+	start := trend.RangeStart.UTC().Format("2006-01-02")
+	if trend.RangeStart.IsZero() {
+		start = "unknown"
+	}
 	fmt.Fprintf(&b, "Topic Trend keyword=%q geo=%q window=%s..%s normalization=%s status=%s",
 		security.SanitizeTerminal(trend.Keyword),
 		security.SanitizeTerminal(trend.Geo),
-		trend.RangeStart.UTC().Format("2006-01-02"),
+		start,
 		trend.RangeEnd.UTC().Format("2006-01-02"),
 		norm,
 		trend.DataStatus,
@@ -276,7 +280,14 @@ func buildSnapshotInternal(
 		case model.EvidenceKindXPost, model.EvidenceKindXReply:
 			xList = append(xList, s)
 		case model.EvidenceKindSERPSnippet:
-			wList = append(wList, s)
+			switch s.Provider {
+			case model.ProviderReddit:
+				rList = append(rList, s)
+			case model.ProviderX:
+				xList = append(xList, s)
+			default:
+				wList = append(wList, s)
+			}
 		default:
 			wList = append(wList, s)
 		}
@@ -316,12 +327,17 @@ func buildSnapshotInternal(
 		}
 		trendCopy = &tc
 
-		trendSrc := buildTrendSource(tc, trendInline, req, now)
-		if validatedURL, err := security.ValidateHTTPURL(trendSrc.CanonicalURL); err == nil {
-			trendSrc.CanonicalURL = validatedURL
-			allAssigned = append(allAssigned, trendSrc)
-			id := trendSrc.ID
-			topicTrendSourceID = &id
+		// An adapter failure is status information, not a citable observation.
+		if tc.DataStatus == model.TrendDataFailed || (tc.DataStatus == model.TrendDataInsufficient && len(trendInline) == 0) {
+			tc.SourceID = ""
+		} else {
+			trendSrc := buildTrendSource(tc, trendInline, req, now)
+			if validatedURL, err := security.ValidateHTTPURL(trendSrc.CanonicalURL); err == nil {
+				trendSrc.CanonicalURL = validatedURL
+				allAssigned = append(allAssigned, trendSrc)
+				id := trendSrc.ID
+				topicTrendSourceID = &id
+			}
 		}
 	} else if len(trendInline) > 0 {
 		normTrend, _ := NormalizeAndDedupe(trendInline[:1])
@@ -343,8 +359,17 @@ func buildSnapshotInternal(
 		sourcesByID[s.ID] = s
 	}
 
-	// Select diverse evidence up to MaxEvidenceGroups.
-	selected := SelectDiverseEvidence(linked, trendCopy, limits.MaxEvidenceGroups)
+	// Display-only links must not displace usable evidence from the input budget.
+	// Keep their stable IDs and the full list for interactive browsing.
+	eligible := make([]model.Source, 0, len(linked))
+	for _, src := range linked {
+		scope := src.PermissionScope
+		if !src.IsDemo && scope.Display && !scope.InferenceLocal && !scope.InferenceGroq {
+			continue
+		}
+		eligible = append(eligible, src)
+	}
+	selected := SelectDiverseEvidence(eligible, trendCopy, limits.MaxEvidenceGroups)
 
 	// Enforce conservative <= InputTokenBudget (default 8000) including prompt overhead.
 	evidenceBudget := limits.InputTokenBudget - reservedPromptOverheadTokens
@@ -598,22 +623,22 @@ func computeSnapshotHash(snap model.EvidenceSnapshot) (string, error) {
 	// Hash deterministic canonical fields (exclude GeneratedAt wall clock so identical
 	// inputs produce identical SHA-256 snapshot hashes).
 	type canonicalSource struct {
-		ID             string            `json:"id"`
-		Provider       model.Provider    `json:"provider"`
-		AdapterSlug    string            `json:"adapter_slug"`
-		AdapterBackend string            `json:"adapter_backend"`
-		Availability   string            `json:"availability_class"`
-		CanonicalURL   string            `json:"canonical_url"`
-		Title          *string           `json:"title"`
-		BodyExcerpt    string            `json:"body_excerpt"`
-		EvidenceKind   string            `json:"evidence_kind"`
-		EvidenceLabel  string            `json:"evidence_label"`
-		ParentSourceID *string           `json:"parent_source_id"`
-		RootSourceID   *string           `json:"root_source_id"`
-		LinkKind       model.LinkKind    `json:"link_kind"`
-		Community      *string           `json:"community"`
-		Engagement     map[string]int    `json:"engagement"`
-		Rank           *float64          `json:"rank"`
+		ID             string         `json:"id"`
+		Provider       model.Provider `json:"provider"`
+		AdapterSlug    string         `json:"adapter_slug"`
+		AdapterBackend string         `json:"adapter_backend"`
+		Availability   string         `json:"availability_class"`
+		CanonicalURL   string         `json:"canonical_url"`
+		Title          *string        `json:"title"`
+		BodyExcerpt    string         `json:"body_excerpt"`
+		EvidenceKind   string         `json:"evidence_kind"`
+		EvidenceLabel  string         `json:"evidence_label"`
+		ParentSourceID *string        `json:"parent_source_id"`
+		RootSourceID   *string        `json:"root_source_id"`
+		LinkKind       model.LinkKind `json:"link_kind"`
+		Community      *string        `json:"community"`
+		Engagement     map[string]int `json:"engagement"`
+		Rank           *float64       `json:"rank"`
 	}
 
 	cs := make([]canonicalSource, 0, len(snap.SourcesForModel))

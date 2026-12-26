@@ -78,6 +78,37 @@ func TestTrendsLocalFetchTrendingNowRSS(t *testing.T) {
 	}
 }
 
+func TestTrendspygV2Series(t *testing.T) {
+	runner := &mockRunner{runFn: func(_ context.Context, _ string, args ...string) ([]byte, error) {
+		got := strings.Join(args, " ")
+		if !strings.Contains(got, "--output json --quiet") || strings.Contains(got, "--format") {
+			t.Fatalf("incompatible Explore arguments: %s", got)
+		}
+		return []byte(`[
+			{"date":"2026-05-01T00:00:00+00:00","value":0,"is_partial":false},
+			{"date":"2026-05-02T00:00:00+00:00","value":null,"is_partial":true}
+		]`), nil
+	}}
+	adapter := NewTrendsLocalAdapter(config.Default().Adapters, nil, runner)
+	var report *model.TopicTrendReport
+	st, err := adapter.Search(context.Background(), model.SearchRequest{Query: "fusion", Geo: "IN", TimeRange: model.TimeRangeAll},
+		model.DefaultModeLimits(model.ModeQuick), func(ev model.AdapterEvent) {
+			if ev.Trend != nil {
+				report = ev.Trend
+			}
+		})
+	if err != nil || st.State != model.ProviderPartial || report == nil || len(report.Timeline) != 2 {
+		t.Fatalf("unexpected Explore result: %+v, %v", report, err)
+	}
+	a, b := report.Timeline[0], report.Timeline[1]
+	if !report.RangeStart.Equal(a.Timestamp) {
+		t.Fatalf("all-time range must begin with first observation: %v", report.RangeStart)
+	}
+	if a.Interest == nil || *a.Interest != 0 || b.Interest != nil || b.Partial == nil || !*b.Partial {
+		t.Fatalf("lost zero, unknown or partial values: %+v", report.Timeline)
+	}
+}
+
 func TestTrendsLocalExplorePreservesNilUnknownNotZero(t *testing.T) {
 	payload := `{
 		"keyword": "fusion tui",
@@ -160,11 +191,20 @@ func TestTrendsLocalMissingHelperAndRateLimitNeverInventZeros(t *testing.T) {
 			report = ev.Trend
 		}
 	})
-	if err == nil || st.State != model.ProviderDegraded {
-		t.Fatalf("expected degraded error when trendspyg missing, got err=%v st=%+v", err, st)
+	if err != nil || IsBlockError(err) || st.State != model.ProviderUnsupportedByConfig {
+		t.Fatalf("expected non-blocking unsupported_by_config when trendspyg missing, got err=%v st=%+v", err, st)
 	}
-	if report == nil || report.DataStatus != model.TrendDataFailed || len(report.Timeline) != 0 {
-		t.Fatalf("expected failed report with empty/nil timeline (no invented zeros), got %+v", report)
+	if st.AvailabilityClass != model.AvailabilityBestEffort {
+		t.Fatalf("expected best_effort availability class, got %s", st.AvailabilityClass)
+	}
+	if st.DegradedReason == nil || !strings.Contains(*st.DegradedReason, "RSS Trending Now works") {
+		t.Fatalf("expected honest degraded reason, got %v", st.DegradedReason)
+	}
+	if report == nil || report.DataStatus != model.TrendDataInsufficient || len(report.Timeline) != 0 {
+		t.Fatalf("expected insufficient report with empty/nil timeline (no invented zeros), got %+v", report)
+	}
+	if report.LinkKind != model.LinkConstructedTrendsExplore || !strings.Contains(report.ReportURL, "trends.google.com/trends/explore") {
+		t.Fatalf("expected constructed Explore URL, got linkKind=%s url=%q", report.LinkKind, report.ReportURL)
 	}
 
 	rateLimitRunner := &mockRunner{

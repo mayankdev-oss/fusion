@@ -24,7 +24,7 @@ var ansiPattern = regexp.MustCompile(
 var (
 	groqKeyPattern    = regexp.MustCompile(`\bgsk_[A-Za-z0-9_-]{8,}`)
 	bearerPattern     = regexp.MustCompile(`(?i)\bBearer\s+[A-Za-z0-9._~+/=-]+`)
-	kvSecretPattern   = regexp.MustCompile(`(?i)\b(GROQ_API_KEY|api_key|apikey|api-key|access_token|auth_token|token|authorization)\s*([=:])\s*("[^"]*"|'[^']*'|[^\s&,;]+)`)
+	kvSecretPattern   = regexp.MustCompile(`(?i)\b(GROQ_API_KEY|MONID_API_KEY|BROWSERLESS_API_KEY|api_key|apikey|api-key|access_token|auth_token|token|authorization)\s*([=:])\s*("[^"]*"|'[^']*'|[^\s&,;]+)`)
 )
 
 // SanitizeTerminal removes ANSI CSI/OSC/DCS escape sequences, Unicode bidi override

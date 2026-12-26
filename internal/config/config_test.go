@@ -194,3 +194,187 @@ func TestValidateInvariants(t *testing.T) {
 		t.Fatal("expected advisory warning when groq_enabled=true without GROQ_API_KEY")
 	}
 }
+
+func TestSetupCompletedAndGroqKeyFile(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+
+	// Ensure GROQ_API_KEY is unset for file-fallback check.
+	if prev, ok := os.LookupEnv("GROQ_API_KEY"); ok {
+		if err := os.Unsetenv("GROQ_API_KEY"); err != nil {
+			t.Fatalf("unset GROQ_API_KEY: %v", err)
+		}
+		t.Cleanup(func() { _ = os.Setenv("GROQ_API_KEY", prev) })
+	}
+
+	wantDir := filepath.Join(home, ".fusion")
+	if got := DefaultDir(); got != wantDir {
+		t.Fatalf("DefaultDir() = %q, want %q", got, wantDir)
+	}
+	cfgPath := DefaultConfigPath()
+	keyPath := DefaultGroqKeyPath()
+	if cfgPath != filepath.Join(wantDir, "config.toml") {
+		t.Fatalf("DefaultConfigPath() = %q", cfgPath)
+	}
+	if keyPath != filepath.Join(wantDir, "groq.key") {
+		t.Fatalf("DefaultGroqKeyPath() = %q", keyPath)
+	}
+
+	// Default SetupCompleted is false.
+	def := Default()
+	if def.SetupCompleted {
+		t.Fatal("expected default SetupCompleted to be false")
+	}
+
+	// Missing key file returns ("", nil).
+	k, err := LoadGroqKey(keyPath)
+	if err != nil || k != "" {
+		t.Fatalf("LoadGroqKey missing = (%q, %v), want (\"\", nil)", k, err)
+	}
+
+	// Empty key and empty path rejected.
+	if err := SaveGroqKey(keyPath, "   "); err == nil {
+		t.Fatal("expected error saving empty Groq key")
+	}
+	if err := SaveGroqKey("", "gsk_validkey123456"); err == nil {
+		t.Fatal("expected error saving Groq key with empty path")
+	}
+
+	// SaveGroqKey trims whitespace and creates parent dirs atomically.
+	fileSecret := "gsk_file_secret_value_123456"
+	if err := SaveGroqKey(keyPath, "  "+fileSecret+"\n"); err != nil {
+		t.Fatalf("SaveGroqKey failed: %v", err)
+	}
+	loadedKey, err := LoadGroqKey(keyPath)
+	if err != nil || loadedKey != fileSecret {
+		t.Fatalf("LoadGroqKey = (%q, %v), want %q", loadedKey, err, fileSecret)
+	}
+
+	// Save SetupCompleted=true to config.toml and verify the key is NEVER written there.
+	def.SetupCompleted = true
+	def.SetGroqAPIKey(fileSecret)
+	if err := Save(cfgPath, def); err != nil {
+		t.Fatalf("Save config.toml failed: %v", err)
+	}
+	rawCfg, err := os.ReadFile(cfgPath)
+	if err != nil {
+		t.Fatalf("read config.toml: %v", err)
+	}
+	if strings.Contains(string(rawCfg), fileSecret) || strings.Contains(strings.ToLower(string(rawCfg)), "groq_api_key") {
+		t.Fatalf("Groq key leaked into config.toml:\n%s", rawCfg)
+	}
+
+	// Load picks up setup_completed and falls back to DefaultGroqKeyPath() when env is unset.
+	loaded, err := Load(cfgPath)
+	if err != nil {
+		t.Fatalf("Load failed: %v", err)
+	}
+	if !loaded.SetupCompleted {
+		t.Fatal("expected SetupCompleted=true after round-trip")
+	}
+	if loaded.GroqAPIKey() != fileSecret {
+		t.Fatalf("GroqAPIKey() = %q, want file key %q", loaded.GroqAPIKey(), fileSecret)
+	}
+
+	// Env var ALWAYS takes precedence over groq.key file.
+	envSecret := "gsk_env_override_value_999999"
+	t.Setenv("GROQ_API_KEY", envSecret)
+	loadedEnv, err := Load(cfgPath)
+	if err != nil {
+		t.Fatalf("Load with env override failed: %v", err)
+	}
+	if loadedEnv.GroqAPIKey() != envSecret {
+		t.Fatalf("GroqAPIKey() = %q, want env override %q", loadedEnv.GroqAPIKey(), envSecret)
+	}
+}
+
+func TestMonidKeyFileAndConfig(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	if prev, ok := os.LookupEnv("MONID_API_KEY"); ok {
+		_ = os.Unsetenv("MONID_API_KEY")
+		t.Cleanup(func() { _ = os.Setenv("MONID_API_KEY", prev) })
+	}
+
+	keyPath := DefaultMonidKeyPath()
+	cfgPath := DefaultConfigPath()
+	if err := SaveMonidKey(keyPath, "  monid_file_secret_123 \n"); err != nil {
+		t.Fatalf("SaveMonidKey failed: %v", err)
+	}
+	got, err := LoadMonidKey(keyPath)
+	if err != nil || got != "monid_file_secret_123" {
+		t.Fatalf("LoadMonidKey = (%q, %v)", got, err)
+	}
+
+	cfg := Default()
+	cfg.Adapters.RedditBackend = RedditBackendMonid
+	cfg.Adapters.XBackend = XBackendMonid
+	cfg.SetMonidAPIKey("monid_file_secret_123")
+	if err := Save(cfgPath, cfg); err != nil {
+		t.Fatalf("Save config failed: %v", err)
+	}
+	raw, _ := os.ReadFile(cfgPath)
+	if strings.Contains(string(raw), "monid_file_secret_123") {
+		t.Fatal("Monid API key leaked into config.toml")
+	}
+
+	loaded, err := Load(cfgPath)
+	if err != nil {
+		t.Fatalf("Load config failed: %v", err)
+	}
+	if loaded.MonidAPIKey() != "monid_file_secret_123" {
+		t.Fatalf("MonidAPIKey() = %q, want file key", loaded.MonidAPIKey())
+	}
+
+	t.Setenv("MONID_API_KEY", "monid_env_override_999")
+	loadedEnv, err := Load(cfgPath)
+	if err != nil {
+		t.Fatalf("Load with MONID_API_KEY env failed: %v", err)
+	}
+	if loadedEnv.MonidAPIKey() != "monid_env_override_999" {
+		t.Fatalf("MonidAPIKey() = %q, want env override", loadedEnv.MonidAPIKey())
+	}
+}
+
+func TestBrowserlessStorageAndExplicitImport(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("HOME", dir)
+	t.Setenv("USERPROFILE", dir)
+	t.Setenv("BROWSERLESS_API_KEY", "")
+	os.Unsetenv("BROWSERLESS_API_KEY")
+	pkg := filepath.Join(dir, ".google-ai-mode-py")
+	if err := os.Mkdir(pkg, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(pkg, "config.json"), []byte("{\"browserless_api_key\":\"python-fixture\"}"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dir, "config.toml")
+	cfg, err := Load(path)
+	if err != nil || cfg.BrowserlessAPIKey() != "" || PythonBrowserlessKey() != "python-fixture" {
+		t.Fatal("must explicitly opt in to import")
+	}
+	if err := SaveBrowserlessKey(DefaultBrowserlessKeyPath(), " fixture-secret "); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err = Load(path)
+	if err != nil || cfg.BrowserlessAPIKey() != "fixture-secret" {
+		t.Fatal("missing saved key")
+	}
+	cfg.BrowserlessPrompted = true
+	if err := Save(path, cfg); err != nil {
+		t.Fatal(err)
+	}
+	raw, _ := os.ReadFile(path)
+	data, _ := json.Marshal(cfg)
+	if strings.Contains(string(raw)+string(data), "fixture-secret") {
+		t.Fatal("key serialized")
+	}
+	t.Setenv("BROWSERLESS_API_KEY", "env-fixture")
+	cfg, err = Load(path)
+	if err != nil || cfg.BrowserlessAPIKey() != "env-fixture" || !cfg.BrowserlessPrompted {
+		t.Fatal("environment precedence or prompt flag")
+	}
+}

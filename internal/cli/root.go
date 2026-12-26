@@ -19,6 +19,7 @@ import (
 
 	"github.com/google/uuid"
 
+	"github.com/mayankdev-oss/fusion/internal/config"
 	"github.com/mayankdev-oss/fusion/internal/model"
 	"github.com/mayankdev-oss/fusion/internal/providers"
 	"github.com/mayankdev-oss/fusion/internal/research"
@@ -28,6 +29,10 @@ import (
 )
 
 const versionString = "fusion (v0.3 core)"
+
+// runTUI is a replaceable hook so unit tests can verify bare fusion / --tui / --demo
+// launch wiring without requiring an interactive terminal.
+var runTUI = ui.Run
 
 // Run dispatches CLI commands and returns a process exit code (0 on success).
 func Run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
@@ -39,12 +44,7 @@ func Run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	}
 
 	if len(args) == 0 {
-		if err := ui.Run(ctx, nil); err != nil && !errors.Is(err, ui.ErrTUIPendingReference) {
-			fmt.Fprintf(stderr, "error: %v\n", sanitize(err.Error()))
-			return 1
-		}
-		fmt.Fprint(stdout, formatTUIPendingNotice(false))
-		return 0
+		return launchTUI(ctx, nil, false, stderr)
 	}
 
 	first := args[0]
@@ -55,14 +55,10 @@ func Run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	case "--version", "-v", "version":
 		fmt.Fprintln(stdout, versionString)
 		return 0
-	case "--tui", "--demo":
-		demoFlag := first == "--demo"
-		if err := ui.Run(ctx, nil); err != nil && !errors.Is(err, ui.ErrTUIPendingReference) {
-			fmt.Fprintf(stderr, "error: %v\n", sanitize(err.Error()))
-			return 1
-		}
-		fmt.Fprint(stdout, formatTUIPendingNotice(demoFlag))
-		return 0
+	case "--tui":
+		return launchTUI(ctx, args[1:], false, stderr)
+	case "--demo":
+		return launchTUI(ctx, args[1:], true, stderr)
 	case "doctor":
 		return runDoctor(ctx, args[1:], stdout, stderr)
 	case "search":
@@ -79,6 +75,8 @@ func Run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		return runHealth(ctx, args[1:], stdout, stderr)
 	case "cache":
 		return runCache(ctx, args[1:], stdout, stderr)
+	case "update":
+		return runUpdate(ctx, args[1:], stdout, stderr)
 	default:
 		fmt.Fprintf(stderr, "unknown command %q\n\n%s", sanitize(first), formatUsage())
 		return 2
@@ -99,7 +97,7 @@ func runDoctor(ctx context.Context, args []string, stdout, stderr io.Writer) int
 		return 2
 	}
 
-	cfg, _, _, err := loadConfigAndPolicy(*configPath, *demo)
+	cfg, policy, _, err := loadConfigAndPolicy(*configPath, *demo)
 	if err != nil {
 		fmt.Fprintf(stderr, "error loading config: %s\n", sanitize(err.Error()))
 		return 1
@@ -136,6 +134,14 @@ func runDoctor(ctx context.Context, args []string, stdout, stderr io.Writer) int
 			continue
 		}
 		meta := adapter.Meta()
+		if !policy.Allowed(prov, security.ScopeCollect) {
+			report.Checks = append(report.Checks, DoctorCheckRow{
+				Provider: prov, AdapterSlug: meta.Slug, Backend: meta.Backend, Version: meta.Version,
+				AvailabilityClass: meta.AvailabilityClass, Result: "disabled", StatusLabel: "disabled by config",
+				Detail: strings.TrimSpace("Collection disabled. No probe sent. " + sanitize(policy.ScopeFor(prov).Notes)),
+			})
+			continue
+		}
 		run, checkErr := adapter.HealthCheck(ctx)
 		if run.StartedAt.IsZero() {
 			run.StartedAt = now
@@ -170,7 +176,7 @@ func runDoctor(ctx context.Context, args []string, stdout, stderr io.Writer) int
 		report.Checks = append(report.Checks, DoctorCheckRow{
 			Provider:          meta.Provider,
 			AdapterSlug:       meta.Slug,
-			Backend:           meta.Backend,
+			Backend:           run.Backend,
 			Version:           meta.Version,
 			AvailabilityClass: meta.AvailabilityClass,
 			Result:            run.Result,
@@ -206,7 +212,7 @@ func runSearch(ctx context.Context, args []string, stdout, stderr io.Writer) int
 	sourceCSV := fs.String("source", "", "comma-separated providers (reddit,x,google,topic_trends)")
 	geo := fs.String("geo", "", "region code (e.g. IN, US)")
 	timeRange := fs.String("time", "", "time range: day, week, month, year, all")
-	trendKW := fs.String("trend-keyword", "", "optional Google Trends Explore keyword")
+	trendKW := fs.String("trend-keyword", "", "opt in to Google Trends Explore with this keyword")
 	noAI := fs.Bool("no-ai", false, "skip synthesis and return permitted sources only")
 	demo := fs.Bool("demo", false, "use zero-network synthetic fixtures")
 	demoScenario := fs.String("demo-scenario", "default", "demo scenario: default, degraded-reddit, x-unsupported, low-trends")
@@ -273,8 +279,26 @@ func runSearch(ctx context.Context, args []string, stdout, stderr io.Writer) int
 			fmt.Fprintln(stderr, "error: --groq refused because GROQ_API_KEY is not set (BR-10)")
 			return 1
 		}
+		// User explicitly opted into Groq for this command.
+		cfgCopy := cfg
+		cfgCopy.Inference.Backend = model.InferenceGroq
+		policy = policyForConfig(cfgCopy, *demo)
 	}
 
+	if len(selectedProviders) == 0 {
+		if *demo {
+			selectedProviders = research.SearchProviders(true)
+		} else {
+			selectedProviders = initialProviders(cfg, policy)
+			if strings.TrimSpace(*trendKW) != "" {
+				selectedProviders = append(selectedProviders, model.ProviderTopicTrends)
+			}
+			if len(selectedProviders) == 0 {
+				fmt.Fprintln(stderr, "error: no search providers enabled")
+				return 1
+			}
+		}
+	}
 	req := model.SearchRequest{
 		SearchID:         uuid.New(),
 		Query:            query,
@@ -324,8 +348,9 @@ func runSearch(ctx context.Context, args []string, stdout, stderr io.Writer) int
 		}
 	}
 
+	adapters := wrapAdaptersForGroq(reg, policy, *useGroq && *confirmGroq)
 	orch := research.NewOrchestrator(research.OrchestratorOptions{
-		Adapters:      reg,
+		Adapters:      adapters,
 		Health:        healthGate,
 		Spend:         db,
 		Policy:        policy,
@@ -362,65 +387,7 @@ func runSearch(ctx context.Context, args []string, stdout, stderr io.Writer) int
 	}
 
 	// Persist permitted search record, sources, edges, and report to SQLite.
-	now := time.Now().UTC()
-	meta := SearchMetadata{
-		Mode:               plan.Request.Mode,
-		Geo:                plan.Request.Geo,
-		Locale:             plan.Request.Locale,
-		TimeRange:          plan.Request.TimeRange,
-		TrendKeyword:       plan.Request.TrendKeyword,
-		Providers:          plan.Request.Providers,
-		IsDemo:             *demo,
-		DemoScenario:       string(scenario),
-		AIEnabled:          plan.Request.AIEnabled,
-		InferenceBackend:   plan.Request.InferenceBackend,
-		SnapshotHash:       res.Snapshot.SnapshotHash,
-		SourceIDs:          res.Snapshot.SourceIDs,
-		DegradedProviders:  res.Snapshot.DegradedProviders,
-		ProviderStatuses:   res.Snapshot.ProviderStatuses,
-		TopicTrendSourceID: res.Snapshot.TopicTrendSourceID,
-		LocalModelNotice:   extractLocalModelNotice(res.Report),
-		EstimatedCost:      plan.EstimatedCost,
-		CostState:          plan.CostState,
-		GeneratedAt:        res.Snapshot.GeneratedAt,
-	}
-	status := "ok"
-	if len(res.Snapshot.DegradedProviders) > 0 {
-		status = "partial"
-	}
-	if err := db.SaveSearch(model.SearchRecord{
-		ID:          plan.Request.SearchID,
-		Query:       plan.Request.Query,
-		FiltersJSON: encodeSearchMetadata(meta),
-		CreatedAt:   now,
-		Status:      status,
-	}); err != nil {
-		fmt.Fprintf(stderr, "WARN: failed to save search header: %s\n", sanitize(err.Error()))
-	}
-
-	orderedSources := make([]model.Source, 0, len(res.SourcesByID))
-	for _, id := range res.Snapshot.SourceIDs {
-		if src, ok := res.SourcesByID[id]; ok {
-			orderedSources = append(orderedSources, src)
-		}
-	}
-	if _, err := db.SaveSources(plan.Request.SearchID, orderedSources, storage.DefaultSourceTTL, now); err != nil {
-		fmt.Fprintf(stderr, "WARN: failed to save sources: %s\n", sanitize(err.Error()))
-	}
-	if err := db.SaveSourceEdges(plan.Request.SearchID, res.Edges); err != nil {
-		fmt.Fprintf(stderr, "WARN: failed to save source edges: %s\n", sanitize(err.Error()))
-	}
-	if res.Report != nil && canCacheSnapshot(res.SourcesByID, *demo) {
-		reportScope := security.DefaultLivePermissionScope()
-		if *demo {
-			reportScope = security.DemoPermissionScope()
-		} else {
-			reportScope.Cache = true
-		}
-		if err := db.SaveReport(plan.Request.SearchID, res.Snapshot.SnapshotHash, *res.Report, reportScope, storage.DefaultReportTTL, now); err != nil {
-			fmt.Fprintf(stderr, "WARN: failed to save report: %s\n", sanitize(err.Error()))
-		}
-	}
+	persistSearchResult(db, plan, res, *demo, scenario, time.Now().UTC(), stderr)
 
 	// Write permitted report/output to stdout (TRD §10).
 	switch outFmt {
@@ -472,6 +439,10 @@ func runTrends(ctx context.Context, args []string, stdout, stderr io.Writer) int
 	}
 
 	geo := strings.ToUpper(strings.TrimSpace(*geoFlag))
+	if !policy.Allowed(model.ProviderTopicTrends, security.ScopeCollect) || !policy.Allowed(model.ProviderTopicTrends, security.ScopeDisplay) {
+		fmt.Fprintln(stderr, "error: Trends collection or display disabled by provider permissions")
+		return 1
+	}
 	if geo == "" {
 		geo = strings.ToUpper(strings.TrimSpace(cfg.Search.Geo))
 	}
@@ -571,7 +542,7 @@ func runTrends(ctx context.Context, args []string, stdout, stderr io.Writer) int
 		return 0
 	}
 
-	fmt.Fprint(stdout, formatTrendsText(items, geo, fetchedAt, stale, fromCache))
+	fmt.Fprint(stdout, formatTrendsText(items, geo, fetchedAt, stale, fromCache, *demo))
 	return 0
 }
 
@@ -669,6 +640,10 @@ func runExport(ctx context.Context, args []string, stdout, stderr io.Writer) int
 	meta := decodeSearchMetadata(rec.FiltersJSON)
 	if meta.IsDemo {
 		policy = security.NewPolicy(cfg.Permissions, true)
+	} else {
+		cfgCopy := cfg
+		cfgCopy.Inference.Backend = model.InferenceGroq
+		policy = policyForConfig(cfgCopy, false)
 	}
 
 	now := time.Now().UTC()
@@ -787,6 +762,10 @@ func runResynth(ctx context.Context, args []string, stdout, stderr io.Writer) in
 	meta := decodeSearchMetadata(rec.FiltersJSON)
 	if meta.IsDemo {
 		policy = security.NewPolicy(cfg.Permissions, true)
+	} else {
+		cfgCopy := cfg
+		cfgCopy.Inference.Backend = model.InferenceGroq
+		policy = policyForConfig(cfgCopy, false)
 	}
 
 	now := time.Now().UTC()
@@ -807,6 +786,7 @@ func runResynth(ctx context.Context, args []string, stdout, stderr io.Writer) in
 	}
 
 	snap, byID := reconstructSnapshot(rec, meta, sources)
+	applyAuthorizedInferenceScope(snap.SourcesForModel, byID, policy, *confirmGroq)
 	orch := research.NewOrchestrator(research.OrchestratorOptions{
 		Health:        newCircuitBreaker(db, cfg),
 		Spend:         db,
@@ -864,7 +844,8 @@ func runHealth(ctx context.Context, args []string, stdout, stderr io.Writer) int
 	fs.SetOutput(stderr)
 	configPath := fs.String("config", "", "path to TOML config file")
 	asJSON := fs.Bool("json", false, "output JSON")
-	if err := fs.Parse(reorderFlags(args, map[string]bool{"json": true})); err != nil {
+	reset := fs.Bool("reset", false, "reset open/degraded adapter circuit breakers")
+	if err := fs.Parse(reorderFlags(args, map[string]bool{"json": true, "reset": true})); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			return 0
 		}
@@ -884,6 +865,28 @@ func runHealth(ctx context.Context, args []string, stdout, stderr io.Writer) int
 	defer db.Close()
 
 	cb := newCircuitBreaker(db, cfg)
+	if *reset {
+		existing, err := db.ListHealth()
+		if err != nil {
+			fmt.Fprintf(stderr, "error listing adapter health: %s\n", sanitize(err.Error()))
+			return 1
+		}
+		now := time.Now().UTC()
+		resetCount := 0
+		for _, h := range existing {
+			if h.CircuitState != model.CircuitClosed || h.ConsecutiveFailures > 0 {
+				if err := cb.RecordSuccess(h.AdapterSlug, h.Backend, now); err != nil {
+					fmt.Fprintf(stderr, "error resetting %s/%s: %s\n", h.AdapterSlug, h.Backend, sanitize(err.Error()))
+					return 1
+				}
+				resetCount++
+			}
+		}
+		if !*asJSON {
+			fmt.Fprintf(stderr, "Reset %d adapter circuit breaker(s).\n", resetCount)
+		}
+	}
+
 	healthRows, err := db.ListHealth()
 	if err != nil {
 		fmt.Fprintf(stderr, "error listing adapter health: %s\n", sanitize(err.Error()))
@@ -1019,4 +1022,147 @@ func reorderFlags(args []string, boolFlags map[string]bool) []string {
 		positional = append(positional, arg)
 	}
 	return append(flags, positional...)
+}
+
+func runUpdate(ctx context.Context, args []string, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("update", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	configPath := fs.String("config", "", "path to TOML config file")
+	if err := fs.Parse(reorderFlags(args, nil)); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return 0
+		}
+		return 2
+	}
+	cfg, _, _, err := loadConfigAndPolicy(*configPath, false)
+	if err != nil {
+		fmt.Fprintf(stderr, "error loading config: %s\n", sanitize(err.Error()))
+		return 1
+	}
+	fmt.Fprintln(stderr, "Updating optional helpers and local backend images...")
+	rep := EnsureDeps(ctx, cfg, true, execBootstrapRunner{})
+	if rep.PipNote != "" {
+		fmt.Fprintln(stdout, rep.PipNote)
+	}
+	if rep.DockerNote != "" {
+		fmt.Fprintln(stdout, rep.DockerNote)
+	}
+	return 0
+}
+
+func launchTUI(ctx context.Context, args []string, demo bool, stderr io.Writer) int {
+	fs := flag.NewFlagSet("fusion", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	configPath := fs.String("config", "", "path to TOML config file")
+	if err := fs.Parse(reorderFlags(args, nil)); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return 0
+		}
+		return 2
+	}
+
+	cfgPath := strings.TrimSpace(*configPath)
+	if cfgPath == "" && !demo {
+		cfgPath = config.DefaultConfigPath()
+	}
+	cfg, _, _, err := loadConfigAndPolicy(cfgPath, demo)
+	if err != nil {
+		fmt.Fprintf(stderr, "error loading config: %s\n", sanitize(err.Error()))
+		return 1
+	}
+
+	db, err := openStorage(cfg.DBPath, false)
+	if err != nil {
+		fmt.Fprintf(stderr, "error opening database: %s\n", sanitize(err.Error()))
+		return 1
+	}
+	defer db.Close()
+
+	ctrlPolicy := policyForConfig(cfg, demo)
+	ctrl := newFusionControllerWithPaths(cfg, cfgPath, config.DefaultGroqKeyPath(), db, demo, ctrlPolicy, nil, nil, nil)
+	bootCtx, cancelBoot := context.WithCancel(ctx)
+	defer cancelBoot()
+	if !demo {
+		ctrl.startBootstrap(bootCtx)
+	}
+	if err := runTUI(ctx, ctrl); err != nil {
+		fmt.Fprintf(stderr, "error running TUI: %s\n", sanitize(err.Error()))
+		return 1
+	}
+	return 0
+}
+
+func persistSearchResult(
+	db *storage.DB,
+	plan research.ExecutionPlan,
+	res research.ResearchResult,
+	demo bool,
+	scenario providers.DemoScenario,
+	now time.Time,
+	stderr io.Writer,
+) {
+	warn := func(format string, args ...any) {
+		if stderr != nil {
+			fmt.Fprintf(stderr, format, args...)
+		}
+	}
+	meta := SearchMetadata{
+		Mode:               plan.Request.Mode,
+		Geo:                plan.Request.Geo,
+		Locale:             plan.Request.Locale,
+		TimeRange:          plan.Request.TimeRange,
+		TrendKeyword:       plan.Request.TrendKeyword,
+		Providers:          plan.Request.Providers,
+		IsDemo:             demo,
+		DemoScenario:       string(scenario),
+		AIEnabled:          plan.Request.AIEnabled,
+		InferenceBackend:   plan.Request.InferenceBackend,
+		SnapshotHash:       res.Snapshot.SnapshotHash,
+		SourceIDs:          res.Snapshot.SourceIDs,
+		DegradedProviders:  res.Snapshot.DegradedProviders,
+		ProviderStatuses:   res.Snapshot.ProviderStatuses,
+		TopicTrendSourceID: res.Snapshot.TopicTrendSourceID,
+		LocalModelNotice:   extractLocalModelNotice(res.Report),
+		EstimatedCost:      plan.EstimatedCost,
+		CostState:          plan.CostState,
+		GeneratedAt:        res.Snapshot.GeneratedAt,
+	}
+	status := "ok"
+	if len(res.Snapshot.DegradedProviders) > 0 || res.SynthesisErr != nil {
+		status = "partial"
+	}
+	if err := db.SaveSearch(model.SearchRecord{
+		ID:          plan.Request.SearchID,
+		Query:       plan.Request.Query,
+		FiltersJSON: encodeSearchMetadata(meta),
+		CreatedAt:   now,
+		Status:      status,
+	}); err != nil {
+		warn("WARN: failed to save search header: %s\n", sanitize(err.Error()))
+	}
+
+	orderedSources := make([]model.Source, 0, len(res.SourcesByID))
+	for _, id := range browseIDs(res.SourcesByID) {
+		if src, ok := res.SourcesByID[id]; ok {
+			orderedSources = append(orderedSources, src)
+		}
+	}
+	if _, err := db.SaveSources(plan.Request.SearchID, orderedSources, storage.DefaultSourceTTL, now); err != nil {
+		warn("WARN: failed to save sources: %s\n", sanitize(err.Error()))
+	}
+	if err := db.SaveSourceEdges(plan.Request.SearchID, res.Edges); err != nil {
+		warn("WARN: failed to save source edges: %s\n", sanitize(err.Error()))
+	}
+	// Non-cacheable discovery links are outside the synthesis snapshot.
+	if res.Report != nil && canCacheReportEvidence(res.Snapshot, demo) {
+		reportScope := security.DefaultLivePermissionScope()
+		if demo {
+			reportScope = security.DemoPermissionScope()
+		} else {
+			reportScope.Cache = true
+		}
+		if err := db.SaveReport(plan.Request.SearchID, res.Snapshot.SnapshotHash, *res.Report, reportScope, storage.DefaultReportTTL, now); err != nil {
+			warn("WARN: failed to save report: %s\n", sanitize(err.Error()))
+		}
+	}
 }

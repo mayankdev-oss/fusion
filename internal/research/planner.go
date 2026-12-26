@@ -3,6 +3,7 @@ package research
 import (
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 	"unicode"
@@ -33,11 +34,14 @@ const (
 	groqOutputMicroUSDPer1K model.MicroUSD = 600 // $0.00060 / 1k output tokens
 )
 
-var defaultProviderOrder = []model.Provider{
-	model.ProviderReddit,
-	model.ProviderX,
-	model.ProviderGoogle,
-	model.ProviderTopicTrends,
+// SearchProviders returns a fresh selection. Trends Explore is opt-in for live
+// searches and independent of the Trending Now dashboard.
+func SearchProviders(includeTrends bool) []model.Provider {
+	providers := []model.Provider{model.ProviderGoogle, model.ProviderReddit, model.ProviderX}
+	if includeTrends {
+		providers = append(providers, model.ProviderTopicTrends)
+	}
+	return providers
 }
 
 // ExecutionPlan is the validated, permission-checked execution blueprint produced
@@ -126,9 +130,10 @@ func Plan(req model.SearchRequest, cfg config.Config, policy *security.Policy) (
 		req.EnrichmentEnabled = true
 	}
 
+	hasKeyword := req.TrendKeyword != nil && strings.TrimSpace(*req.TrendKeyword) != ""
 	requestedProviders := dedupeProviders(req.Providers)
 	if len(requestedProviders) == 0 {
-		requestedProviders = append([]model.Provider(nil), defaultProviderOrder...)
+		requestedProviders = SearchProviders(hasKeyword)
 	}
 	for _, p := range requestedProviders {
 		if !p.Valid() {
@@ -157,19 +162,39 @@ func Plan(req model.SearchRequest, cfg config.Config, policy *security.Policy) (
 		return ExecutionPlan{}, errors.New("no requested providers are authorized for collection")
 	}
 
-	// Derive effective trend keyword (explicit value wins; otherwise sanitized hint).
-	if req.TrendKeyword != nil && strings.TrimSpace(*req.TrendKeyword) != "" {
-		cleaned := sanitizeTrendKeyword(*req.TrendKeyword)
-		if cleaned == "" {
-			return ExecutionPlan{}, errors.New("trend_keyword must contain usable text after sanitization")
+	// An index-only query is a link lookup. Do not start or bill an LLM
+	// when the configured providers only allow displaying the results.
+	if req.AIEnabled {
+		displayOnly := true
+		for _, p := range plan.AllowedProviders {
+			if !cfg.Adapters.UsesHNLinks(p) || policy.Allowed(p, security.ScopeInferenceLocal) || policy.Allowed(p, security.ScopeInferenceGroq) {
+				displayOnly = false
+				break
+			}
 		}
-		plan.EffectiveTrendKeyword = cleaned
-	} else {
-		plan.EffectiveTrendKeyword = deriveTrendKeywordHint(req.Query)
+		if displayOnly {
+			req.AIEnabled = false
+			plan.Request.AIEnabled = false
+			plan.Warnings = append(plan.Warnings, "Social results are display only. AI report skipped.")
+		}
 	}
-	if plan.EffectiveTrendKeyword != "" {
-		kw := plan.EffectiveTrendKeyword
-		plan.Request.TrendKeyword = &kw
+
+	// Derive effective trend keyword (explicit value wins; otherwise sanitized hint).
+	plan.Request.TrendKeyword = nil
+	if slices.Contains(plan.AllowedProviders, model.ProviderTopicTrends) {
+		if hasKeyword {
+			cleaned := sanitizeTrendKeyword(*req.TrendKeyword)
+			if cleaned == "" {
+				return ExecutionPlan{}, errors.New("trend_keyword must contain usable text after sanitization")
+			}
+			plan.EffectiveTrendKeyword = cleaned
+		} else {
+			plan.EffectiveTrendKeyword = deriveTrendKeywordHint(req.Query)
+		}
+		if plan.EffectiveTrendKeyword != "" {
+			kw := plan.EffectiveTrendKeyword
+			plan.Request.TrendKeyword = &kw
+		}
 	}
 
 	// Compute stage deadlines per TRD §9.1:

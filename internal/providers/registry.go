@@ -23,7 +23,7 @@ import (
 const (
 	// Pinned local adapter versions recorded in DefaultManifest (BR-12).
 	VersionSearXNG     = "0.3.0-local"
-	VersionRedditLocal = "0.3.0-reddrix"
+	VersionRedditLocal = "0.3.1-reddit"
 	VersionXLocal      = "0.3.0-fxtwitter"
 	VersionTrendsLocal = "0.3.0-trendspyg"
 
@@ -208,7 +208,7 @@ func DefaultManifest() []model.AdapterManifestEntry {
 			Version:           VersionRedditLocal,
 			AvailabilityClass: model.AvailabilityBestEffort,
 			Permissions:       liveScope,
-			Notes:             "Optional external reddrix helper (stealth=adaptive default); intermittent 403/init failures expected.",
+			Notes:             "Optional reddrix helper or approved Reddit OAuth post search.",
 		},
 		{
 			AdapterSlug:       "x_local",
@@ -233,10 +233,34 @@ func BuildLiveRegistry(cfg config.Config, client *http.Client) *Registry {
 	httpClient := ensureHTTPClient(client)
 	runner := ExecCommandRunner{}
 
-	reg.Register(model.ProviderGoogle, NewSearXNGAdapter(cfg.Adapters, httpClient))
-	reg.Register(model.ProviderReddit, NewRedditLocalAdapter(cfg.Adapters, runner))
-	reg.Register(model.ProviderX, NewXLocalAdapter(cfg.Adapters, httpClient))
-	reg.Register(model.ProviderTopicTrends, NewTrendsLocalAdapter(cfg.Adapters, httpClient, runner))
+	web := NewSearXNGAdapter(cfg.Adapters, httpClient)
+	web.cacheAllowed = cfg.Permissions[model.ProviderGoogle].Cache
+	if cfg.BrowserlessAPIKey() != "" {
+		reg.Register(model.ProviderGoogle, &googleAIMode{key: cfg.BrowserlessAPIKey(), scope: security.NewPolicy(cfg.Permissions, false).ScopeFor(model.ProviderGoogle), fallback: web, run: runGoogleAI})
+	} else {
+		reg.Register(model.ProviderGoogle, web)
+	}
+	if cfg.Adapters.UsesHNLinks(model.ProviderReddit) {
+		reg.Register(model.ProviderReddit, newHNLinks(cfg, model.ProviderReddit, httpClient))
+	} else if cfg.Adapters.RedditBackend == config.RedditBackendOAuth {
+		reg.Register(model.ProviderReddit, &redditOAuthAdapter{client: httpClient, scope: cfg.Permissions[model.ProviderReddit]})
+	} else if cfg.Adapters.RedditBackend == config.RedditBackendMonid || (cfg.Adapters.RedditBackend != config.RedditBackendOAuth && strings.TrimSpace(cfg.MonidAPIKey()) != "") {
+		mc := NewMonidClient(cfg.Adapters.MonidBaseURL, cfg.MonidAPIKey(), httpClient)
+		reg.Register(model.ProviderReddit, NewMonidRedditAdapter(cfg.Adapters, mc, httpClient))
+	} else {
+		reg.Register(model.ProviderReddit, NewRedditLocalAdapter(cfg.Adapters, runner))
+	}
+	if cfg.Adapters.UsesHNLinks(model.ProviderX) {
+		reg.Register(model.ProviderX, newHNLinks(cfg, model.ProviderX, httpClient))
+	} else if cfg.Adapters.XBackend == config.XBackendMonid || (cfg.Adapters.XBackend != config.XBackendNitter && strings.TrimSpace(cfg.MonidAPIKey()) != "") {
+		mc := NewMonidClient(cfg.Adapters.MonidBaseURL, cfg.MonidAPIKey(), httpClient)
+		reg.Register(model.ProviderX, NewMonidXAdapter(cfg.Adapters, mc, httpClient))
+	} else {
+		reg.Register(model.ProviderX, NewXLocalAdapter(cfg.Adapters, httpClient))
+	}
+	trends := NewTrendsLocalAdapter(cfg.Adapters, httpClient, runner)
+	trends.cacheAllowed = cfg.Permissions[model.ProviderTopicTrends].Cache
+	reg.Register(model.ProviderTopicTrends, trends)
 	return reg
 }
 
@@ -279,8 +303,8 @@ func truncateRunes(s string, max int) string {
 	return string(runes[:max])
 }
 
-func strPtr(s string) *string   { return &s }
-func intPtr(i int) *int         { return &i }
+func strPtr(s string) *string     { return &s }
+func intPtr(i int) *int           { return &i }
 func floatPtr(f float64) *float64 { return &f }
 func timePtr(t time.Time) *time.Time {
 	return &t

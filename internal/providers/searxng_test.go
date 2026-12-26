@@ -102,6 +102,40 @@ func TestSearXNGSearchSuccessAndSanitization(t *testing.T) {
 	}
 }
 
+func TestSearXNGUpstreamFailuresAndDateSupport(t *testing.T) {
+	var requests atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests.Add(1)
+		if r.URL.Query().Get("q") == "mixed" {
+			_, _ = w.Write([]byte(`{"results":[{"url":"https://example.org","title":"ok","engine":"mwmbl"}],"unresponsive_engines":[["openalex","too many requests"]]}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{"results":[],"unresponsive_engines":[["openalex","too many requests"]]}`))
+	}))
+	defer srv.Close()
+	cfg := config.Default().Adapters
+	cfg.SearXNGURL = srv.URL
+	a := NewSearXNGAdapter(cfg, srv.Client())
+	a.FallbackBaseURL = srv.URL
+	ctx := context.Background()
+	limits := model.DefaultModeLimits(model.ModeQuick)
+	st, err := a.Search(ctx, model.SearchRequest{Query: "mixed"}, limits, nil)
+	if err != nil || st.State != model.ProviderPartial || st.ResultCount != 1 || st.DegradedReason == nil || !strings.Contains(*st.DegradedReason, "openalex") {
+		t.Fatalf("lost results or upstream failure: %+v, %v", st, err)
+	}
+	if _, err := a.Search(ctx, model.SearchRequest{Query: "blocked"}, limits, nil); !IsBlockError(err) {
+		t.Fatalf("expected rate limit, got %v", err)
+	}
+	if run, err := a.HealthCheck(ctx); !IsBlockError(err) || run.Result != "fail" {
+		t.Fatalf("all upstreams failed despite HTTP 200: %+v, %v", run, err)
+	}
+	a.Engines = []string{"mwmbl"}
+	st, err = a.Search(ctx, model.SearchRequest{Query: "restricted", TimeRange: model.TimeRangeMonth}, limits, nil)
+	if err != nil || st.State != model.ProviderUnsupportedByConfig || requests.Load() != 3 {
+		t.Fatalf("unexpected retry, fallback, or date-filter request: requests=%d status=%v", requests.Load(), st)
+	}
+}
+
 func TestSearXNGUnderFiveReturnsPartialAndNoPaidFallback(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		_ = json.NewEncoder(w).Encode(map[string]any{
@@ -176,6 +210,7 @@ func TestSearXNGBlockErrorAndTimeoutAndHealthCheck(t *testing.T) {
 	cfg := config.Default().Adapters
 	cfg.SearXNGURL = srv403.URL
 	adapter := NewSearXNGAdapter(cfg, srv403.Client())
+	adapter.DisableFallback = true
 	st, err := adapter.Search(context.Background(), model.SearchRequest{Query: "test"}, model.DefaultModeLimits(model.ModeQuick), nil)
 	if !IsBlockError(err) || st.State != model.ProviderDegraded {
 		t.Fatalf("expected block error + degraded, got err=%v state=%s", err, st.State)
@@ -191,6 +226,7 @@ func TestSearXNGBlockErrorAndTimeoutAndHealthCheck(t *testing.T) {
 	defer slowSrv.Close()
 	cfg.SearXNGURL = slowSrv.URL
 	slowAdapter := NewSearXNGAdapter(cfg, slowSrv.Client())
+	slowAdapter.DisableFallback = true
 	slowAdapter.Timeout = 30 * time.Millisecond
 	st, err = slowAdapter.Search(context.Background(), model.SearchRequest{Query: "slow"}, model.DefaultModeLimits(model.ModeQuick), nil)
 	if err == nil || st.State != model.ProviderTimeout || !IsRetryableError(err) {

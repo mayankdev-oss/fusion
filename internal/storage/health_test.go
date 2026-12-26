@@ -87,8 +87,8 @@ func TestCircuitBreakerOpenOn403CooldownHalfOpenCloseAndRestart(t *testing.T) {
 	if err != nil {
 		t.Fatalf("GetHealth: %v", err)
 	}
-	if got.CircuitState != model.CircuitClosed || got.ConsecutiveFailures != 0 || got.CooldownUntil != nil || got.LastSuccessAt == nil {
-		t.Fatalf("expected closed & reset health after success, got %+v", got)
+	if got.CircuitState != model.CircuitClosed || got.ConsecutiveFailures != 0 || got.CooldownUntil != nil || got.LastSuccessAt == nil || got.LastErrorCode != nil {
+		t.Fatalf("expected closed & reset health (with cleared last_error_code) after success, got %+v", got)
 	}
 }
 

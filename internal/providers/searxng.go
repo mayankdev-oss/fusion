@@ -25,13 +25,16 @@ const (
 // SearXNGAdapter queries a self-hosted SearXNG JSON API endpoint (TRD §4.3).
 // Zero cost does not mean unlimited volume; upstream engines may throttle or block.
 type SearXNGAdapter struct {
-	BaseURL      string
-	Engines      []string
-	AltEngines   []string
-	Client       *http.Client
-	MaxBodyBytes int64
-	Timeout      time.Duration
-	Now          func() time.Time
+	BaseURL         string
+	Engines         []string
+	AltEngines      []string
+	FallbackBaseURL string // optional override for pure-Go DuckDuckGo fallback (used in tests)
+	DisableFallback bool   // disables automatic DuckDuckGo fallback when SearXNG is unreachable
+	cacheAllowed    bool
+	Client          *http.Client
+	MaxBodyBytes    int64
+	Timeout         time.Duration
+	Now             func() time.Time
 }
 
 // NewSearXNGAdapter builds a SearXNGAdapter from config.AdaptersConfig.
@@ -45,12 +48,13 @@ func NewSearXNGAdapter(cfg config.AdaptersConfig, client *http.Client) *SearXNGA
 		base = "http://127.0.0.1:8888"
 	}
 	return &SearXNGAdapter{
-		BaseURL:      base,
-		Engines:      engines,
-		Client:       ensureHTTPClient(client),
-		MaxBodyBytes: defaultMaxBodyBytes,
-		Timeout:      defaultHTTPTimeout,
-		Now:          func() time.Time { return time.Now().UTC() },
+		BaseURL:         base,
+		Engines:         engines,
+		DisableFallback: cfg.DisableWebFallback,
+		Client:          ensureHTTPClient(client),
+		MaxBodyBytes:    defaultMaxBodyBytes,
+		Timeout:         defaultHTTPTimeout,
+		Now:             func() time.Time { return time.Now().UTC() },
 	}
 }
 
@@ -69,8 +73,33 @@ func (a *SearXNGAdapter) Meta() model.AdapterMeta {
 }
 
 type searXNGResponse struct {
-	Query   string          `json:"query"`
-	Results []searXNGResult `json:"results"`
+	Query        string          `json:"query"`
+	Results      []searXNGResult `json:"results"`
+	Unresponsive [][]string      `json:"unresponsive_engines"`
+}
+
+// SearXNG can return HTTP 200 even if every upstream failed.
+func (r searXNGResponse) upstreamError() error {
+	var failures []string
+	code, block := "upstream_error", false
+	for _, pair := range r.Unresponsive {
+		if len(pair) < 2 {
+			continue
+		}
+		detail := truncateRunes(security.SanitizeTerminal(pair[0]+": "+pair[1]), 160)
+		failures = append(failures, detail)
+		reason := strings.ToLower(pair[1])
+		switch {
+		case strings.Contains(reason, "too many requests"), strings.Contains(reason, "429"):
+			code, block = "429", true
+		case strings.Contains(reason, "captcha"), strings.Contains(reason, "forbidden"), strings.Contains(reason, "403"):
+			code, block = "403", true
+		}
+	}
+	if len(failures) == 0 {
+		return nil
+	}
+	return &TypedAdapterError{Code: code, Block: block, Message: "SearXNG upstream unavailable: " + strings.Join(failures, ", ")}
 }
 
 type searXNGResult struct {
@@ -110,8 +139,21 @@ func (a *SearXNGAdapter) Search(ctx context.Context, req model.SearchRequest, li
 		},
 	}
 
+	if len(a.Engines) == 1 && strings.EqualFold(a.Engines[0], "mwmbl") && searXNGTimeRange(req.TimeRange) != "" {
+		status.State = model.ProviderUnsupportedByConfig
+		status.DegradedReason = strPtr("Mwmbl does not support date filtering. Use --time all.")
+		status.ErrorCode = strPtr("unsupported_by_config")
+		if emit != nil {
+			emit(model.AdapterEvent{Status: &status})
+		}
+		return status, nil
+	}
 	sources, skipped, err := a.fetchOnce(ctx, req, a.Engines, capResults, now)
-	if err != nil {
+	if err != nil && len(sources) > 0 {
+		status.State = model.ProviderPartial
+		status.DegradedReason = strPtr(err.Error())
+		err = nil
+	} else if err != nil {
 		// Optional single retry with alternate engine set only if configured and non-block.
 		if len(a.AltEngines) > 0 && !IsBlockError(err) && ctx.Err() == nil {
 			altSources, altSkipped, altErr := a.fetchOnce(ctx, req, a.AltEngines, capResults, now)
@@ -136,9 +178,41 @@ func (a *SearXNGAdapter) Search(ctx context.Context, req model.SearchRequest, li
 	status.ElapsedMS = time.Since(start).Milliseconds()
 
 	if err != nil {
+		// Graceful zero-setup fallback when SearXNG is unreachable/fails completely
+		// (NOT when a healthy SearXNG simply returned <5 results).
+		if !a.DisableFallback && !IsBlockError(err) && !errors.Is(err, context.Canceled) && ctx.Err() == nil {
+			fbSources, fbErr := SearchDDGFallback(ctx, a.Client, a.FallbackBaseURL, req.Query, capResults)
+			status.ElapsedMS = time.Since(start).Milliseconds()
+			if fbErr == nil && len(fbSources) > 0 {
+				for i := range fbSources {
+					if emit != nil {
+						src := fbSources[i]
+						emit(model.AdapterEvent{Source: &src})
+					}
+				}
+				status.AdapterBackend = ddgFallbackBackend
+				status.AvailabilityClass = model.AvailabilityBestEffort
+				status.State = model.ProviderPartial
+				status.ResultCount = len(fbSources)
+				status.SkippedCount = skipped
+				status.DegradedReason = strPtr("SearXNG unreachable — used native DuckDuckGo web fallback")
+				status.FiltersApplied["fallback"] = ddgFallbackBackend
+				if emit != nil {
+					emit(model.AdapterEvent{Status: &status})
+				}
+				return status, nil
+			}
+			if fbErr != nil {
+				status.DegradedReason = strPtr(fmt.Sprintf("%s; fallback failed: %s", err.Error(), fbErr.Error()))
+			} else {
+				status.DegradedReason = strPtr(err.Error() + "; DuckDuckGo fallback returned 0 results")
+			}
+		} else {
+			status.DegradedReason = strPtr(err.Error())
+		}
+
 		status.SkippedCount = skipped
 		status.ErrorCode = strPtr(errorCode(err))
-		status.DegradedReason = strPtr(err.Error())
 		if errors.Is(err, context.DeadlineExceeded) || errorCode(err) == "timeout" {
 			status.State = model.ProviderTimeout
 		} else if errors.Is(err, context.Canceled) {
@@ -162,7 +236,7 @@ func (a *SearXNGAdapter) Search(ctx context.Context, req model.SearchRequest, li
 	status.ResultCount = len(sources)
 	status.SkippedCount = skipped
 
-	if len(sources) < searXNGMinGoodCount {
+	if len(sources) < searXNGMinGoodCount && status.DegradedReason == nil {
 		status.State = model.ProviderPartial
 		reason := fmt.Sprintf("SearXNG returned %d valid results (< %d); continuing without paid fallback", len(sources), searXNGMinGoodCount)
 		status.DegradedReason = strPtr(reason)
@@ -219,6 +293,7 @@ func (a *SearXNGAdapter) fetchOnce(ctx context.Context, req model.SearchRequest,
 	sources := make([]model.Source, 0, min(len(parsed.Results), capResults))
 	skipped := 0
 	scope := security.DefaultLivePermissionScope()
+	scope.Cache = a.cacheAllowed
 	version := VersionSearXNG
 
 	for idx, r := range parsed.Results {
@@ -279,7 +354,7 @@ func (a *SearXNGAdapter) fetchOnce(ctx context.Context, req model.SearchRequest,
 		})
 	}
 
-	return sources, skipped, nil
+	return sources, skipped, parsed.upstreamError()
 }
 
 func (a *SearXNGAdapter) buildSearchURL(query string, engines []string, locale string, timeRange model.TimeRange) (string, error) {
@@ -333,7 +408,7 @@ func (a *SearXNGAdapter) HealthCheck(ctx context.Context) (model.SmokeTestRun, e
 		StartedAt:   now,
 	}
 
-	endpoint, err := a.buildSearchURL("fusion healthcheck", a.Engines, "", model.TimeRangeAll)
+	endpoint, err := a.buildSearchURL("solar energy", a.Engines, "", model.TimeRangeAll)
 	if err != nil {
 		run.Result = "fail"
 		run.Detail = err.Error()
@@ -384,6 +459,20 @@ func (a *SearXNGAdapter) HealthCheck(ctx context.Context) (model.SmokeTestRun, e
 		return run, tErr
 	}
 
+	if err := parsed.upstreamError(); err != nil {
+		run.Result = "fail"
+		run.Detail = err.Error()
+		if len(parsed.Results) > 0 {
+			run.Result = "partial"
+			return run, nil
+		}
+		return run, err
+	}
+	if len(parsed.Results) == 0 {
+		run.Result = "fail"
+		run.Detail = "SearXNG responded but the test search returned no results"
+		return run, &TypedAdapterError{Code: "empty_results", Message: run.Detail}
+	}
 	run.Result = "ok"
 	run.Detail = fmt.Sprintf("HTTP 200 JSON OK (%d results)", len(parsed.Results))
 	return run, nil

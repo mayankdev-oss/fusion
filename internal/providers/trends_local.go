@@ -1,6 +1,7 @@
 package providers
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"encoding/xml"
@@ -37,6 +38,7 @@ type TrendsLocalAdapter struct {
 	Runner       CommandRunner
 	MaxBodyBytes int64
 	Timeout      time.Duration
+	cacheAllowed bool
 	Now          func() time.Time
 }
 
@@ -319,7 +321,8 @@ func trendsRangeBounds(now time.Time, tr model.TimeRange) (time.Time, time.Time)
 	case model.TimeRangeYear:
 		return end.AddDate(-1, 0, 0), end
 	case model.TimeRangeAll:
-		return end.AddDate(-5, 0, 0), end
+		// The actual first observation depends on the term and geography.
+		return time.Time{}, end
 	default:
 		return end.AddDate(0, -1, 0), end
 	}
@@ -416,15 +419,14 @@ func (a *TrendsLocalAdapter) Search(ctx context.Context, req model.SearchRequest
 	}
 
 	if _, err := a.Runner.LookPath(bin); err != nil {
-		tErr := &TypedAdapterError{
-			Code:      "init_failed",
-			Message:   "optional external helper 'trendspyg' is not installed on PATH; Explore trends unavailable (RSS dashboard works natively)",
-			Block:     false,
-			Retryable: false,
-			Err:       err,
-		}
-		status.State = model.ProviderDegraded
-		return emitFailedTrend(model.TrendDataFailed, tErr.Code, tErr.Message, tErr)
+		status.State = model.ProviderUnsupportedByConfig
+		status.AvailabilityClass = model.AvailabilityBestEffort
+		return emitFailedTrend(
+			model.TrendDataInsufficient,
+			"unsupported_by_config",
+			"trendspyg not installed — Explore time-series unavailable (RSS Trending Now works)",
+			nil,
+		)
 	}
 
 	args := []string{
@@ -432,7 +434,8 @@ func (a *TrendsLocalAdapter) Search(ctx context.Context, req model.SearchRequest
 		"--keyword", keyword,
 		"--geo", geo,
 		"--timeframe", trendsDateParam(tr),
-		"--format", "json",
+		"--output", "json", "--quiet",
+		"--engine", "http", "--cookies", "off", "--max-retries", "1",
 	}
 
 	reqCtx, cancel := withBoundedTimeout(ctx, 25*time.Second)
@@ -460,6 +463,8 @@ func (a *TrendsLocalAdapter) Search(ctx context.Context, req model.SearchRequest
 	version := VersionTrendsLocal
 	title := fmt.Sprintf("Google Trends (%s, %s, %s): %s", geo, trendsDateParam(tr), report.DataStatus, keyword)
 	excerpt := formatTrendExcerpt(report)
+	scope := security.DefaultLivePermissionScope()
+	scope.Cache = a.cacheAllowed
 	src := model.Source{
 		Provider:          model.ProviderTopicTrends,
 		AdapterSlug:       trendsLocalSlug,
@@ -474,7 +479,7 @@ func (a *TrendsLocalAdapter) Search(ctx context.Context, req model.SearchRequest
 		EvidenceKind:      model.EvidenceKindTrendReport,
 		Engagement:        map[string]int{},
 		EvidenceLabel:     model.EvidenceNormalizedTrend,
-		PermissionScope:   security.DefaultLivePermissionScope(),
+		PermissionScope:   scope,
 	}
 
 	if emit != nil {
@@ -498,7 +503,25 @@ func (a *TrendsLocalAdapter) Search(ctx context.Context, req model.SearchRequest
 
 func parseTrendspygPayload(raw []byte, fallbackKeyword, fallbackGeo string, rangeStart, rangeEnd, retrievedAt time.Time, exploreURL string) (model.TopicTrendReport, error) {
 	var p trendspygExplorePayload
-	if err := json.Unmarshal(raw, &p); err != nil {
+	// trendspyg 2.x emits a JSON array for a single keyword. Also accept
+	// the original helper's timeline envelope for existing installations.
+	var err error
+	if bytes.HasPrefix(bytes.TrimSpace(raw), []byte("[")) {
+		var series []struct {
+			Date      string          `json:"date"`
+			Value     json.RawMessage `json:"value"`
+			IsPartial *bool           `json:"is_partial"`
+		}
+		err = json.Unmarshal(raw, &series)
+		for _, point := range series {
+			p.Timeline = append(p.Timeline, trendspygRawPoint{
+				Timestamp: point.Date, Interest: point.Value, Partial: point.IsPartial,
+			})
+		}
+	} else {
+		err = json.Unmarshal(raw, &p)
+	}
+	if err != nil {
 		return model.TopicTrendReport{}, &TypedAdapterError{
 			Code:    "invalid_response",
 			Message: "failed to parse trendspyg Explore JSON",
@@ -541,6 +564,9 @@ func parseTrendspygPayload(raw []byte, fallbackKeyword, fallbackGeo string, rang
 	}
 
 	dataStatus := model.TrendDataStatus(strings.TrimSpace(p.DataStatus))
+	if len(points) > 0 && rangeStart.IsZero() {
+		rangeStart = points[0].Timestamp
+	}
 	if !dataStatus.Valid() {
 		switch {
 		case len(points) == 0 || knownCount == 0:

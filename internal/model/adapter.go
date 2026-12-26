@@ -33,3 +33,11 @@ type Adapter interface {
 	// HealthCheck performs a minimal probe against the adapter backend for daily smoke tests (BR-3).
 	HealthCheck(ctx context.Context) (SmokeTestRun, error)
 }
+
+// GoogleAIModeBackend identifies the optional Browserless-backed Python client.
+const GoogleAIModeBackend = "google-ai-mode-py"
+
+// IsGoogleAIAnswer distinguishes the answer from the accompanying references.
+func (s Source) IsGoogleAIAnswer() bool {
+	return s.AdapterBackend == GoogleAIModeBackend && s.Upstream != nil && *s.Upstream == "google_ai_mode" && s.BodyExcerpt != ""
+}

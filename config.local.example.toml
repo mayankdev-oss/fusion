@@ -1,0 +1,35 @@
+# The Windows launcher copies this file once. Edit config.local.toml for this PC.
+setup_completed = true
+db_path = "fusion.local.db"
+
+# The local Windows profile uses Mwmbl for noncommercial web research.
+# See README.md for attribution, caching and provider permissions.
+[search]
+time_range = "all"
+
+[adapters]
+reddit_backend = "hn_links"
+x_backend = "hn_links"
+searxng_engines = ["mwmbl"]
+disable_web_fallback = true
+
+[inference]
+backend = "local"
+local_runtime = "ollama"
+local_model = "qwen2.5:3b"
+ollama_url = "http://127.0.0.1:11434"
+groq_enabled = false
+
+[trends]
+# Keep startup local. Enable the RSS dashboard only with permission to fetch it.
+dashboard_enabled = false
+
+[permissions.reddit]
+collect = true
+display = true
+notes = "Reddit links shared on Hacker News. Display only."
+
+[permissions.x]
+collect = true
+display = true
+notes = "X links shared on Hacker News, or individual URLs via FxTwitter. Display only."

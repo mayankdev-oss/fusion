@@ -40,6 +40,18 @@ func (m *mockLLM) Complete(_ context.Context, req LLMRequest) (LLMResponse, erro
 	return LLMResponse{}, nil
 }
 
+func TestPromptWithoutTrendSource(t *testing.T) {
+	snap := model.EvidenceSnapshot{SourceIDs: []string{"W1"}}
+	prompt := buildSynthesisUserPrompt(snap)
+	if strings.Contains(prompt, "TOPIC TREND SOURCE ID:") || !strings.Contains(prompt, `"citation_ids": [], "status": "not_requested"`) {
+		t.Fatalf("missing trend data must not suggest a placeholder citation: %s", prompt)
+	}
+	snap.ProviderStatuses = []model.ProviderStatus{{Provider: model.ProviderTopicTrends, State: model.ProviderDegraded}}
+	if !strings.Contains(buildSynthesisUserPrompt(snap), `"status": "insufficient"`) {
+		t.Fatal("requested trends without a source must be distinguished from unrequested trends")
+	}
+}
+
 func sampleSnapshotForSynthesis() (model.EvidenceSnapshot, map[string]model.Source) {
 	now := time.Date(2026, 12, 25, 12, 0, 0, 0, time.UTC)
 	trendID := "T1"
@@ -165,13 +177,13 @@ func TestSynthesizeRepairBudgetAndValidationRejections(t *testing.T) {
 
 	// 2. Invented citation ID, URL in prose, missing T1 on available trend, missing degraded provider.
 	badReport := model.Report{
-		ShortAnswer: model.CitedStatement{Text: "See https://evil.example.com for details.", CitationIDs: []string{"FAKE99"}},
-		Findings:    []model.CitedStatement{{Text: "Claim", CitationIDs: []string{"W1"}}},
+		ShortAnswer:   model.CitedStatement{Text: "See https://evil.example.com for details.", CitationIDs: []string{"FAKE99"}},
+		Findings:      []model.CitedStatement{{Text: "Claim", CitationIDs: []string{"W1"}}},
 		Disagreements: []model.CitedStatement{},
-		TrendContext: model.TrendContext{Text: "High demand!", CitationIDs: []string{"W1"}, Status: model.TrendContextAvailable},
-		Limitations: []string{"Short sample."},
-		Conclusion:  model.CitedStatement{Text: "Done.", CitationIDs: []string{}},
-		Coverage:    model.CoverageGood,
+		TrendContext:  model.TrendContext{Text: "High demand!", CitationIDs: []string{"W1"}, Status: model.TrendContextAvailable},
+		Limitations:   []string{"Short sample."},
+		Conclusion:    model.CitedStatement{Text: "Done.", CitationIDs: []string{}},
+		Coverage:      model.CoverageGood,
 	}
 	errs := ValidateReport(badReport, snap, byID, model.InferenceLocal, SynthesisOptions{})
 	joined := strings.Join(errs, " | ")
@@ -198,6 +210,39 @@ func TestSynthesizeRepairBudgetAndValidationRejections(t *testing.T) {
 	}
 	if len(llmStillBad.calls) != 2 {
 		t.Fatalf("expected at most 2 calls (1 repair max), got %d", len(llmStillBad.calls))
+	}
+}
+
+func TestOllamaUsesScopedReportSchema(t *testing.T) {
+	id := "T1"
+	schema := reportSchema([]string{"W2", "T1"}, &id)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			Format struct {
+				Type       string `json:"type"`
+				Definition struct {
+					Schema struct {
+						Required   []string                   `json:"required"`
+						Properties map[string]json.RawMessage `json:"properties"`
+					} `json:"schema"`
+				} `json:"json_schema"`
+			} `json:"response_format"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			t.Error(err)
+		}
+		got := body.Format.Definition.Schema
+		if body.Format.Type != "json_schema" || len(got.Required) != 8 ||
+			!strings.Contains(string(got.Properties["short_answer"]), `"enum":["W2"]`) ||
+			!strings.Contains(string(got.Properties["trend_context"]), `"enum":["T1"]`) {
+			t.Errorf("unexpected output format: %+v", body.Format)
+		}
+		_, _ = w.Write([]byte(`{"choices":[{"message":{"content":"{}"}}]}`))
+	}))
+	defer srv.Close()
+	_, err := NewOllamaClient(srv.URL, "test", srv.Client()).Complete(context.Background(), LLMRequest{JSONSchema: schema})
+	if err != nil {
+		t.Fatal(err)
 	}
 }
 
@@ -286,5 +331,58 @@ func TestOpenAICompatClientsAndDemoStub(t *testing.T) {
 	}
 	if !foundExact {
 		t.Fatalf("expected exact semicolon-containing reason preserved in single limitation bullet, got: %v", demoSemi.Limitations)
+	}
+}
+
+func TestSynthesizeEmptyVsPolicyFilteredErrors(t *testing.T) {
+	groqMock := &mockLLM{
+		name:      "groq",
+		backend:   model.InferenceGroq,
+		modelName: "openai/gpt-oss-20b",
+	}
+
+	// Case 1: 0 sources retrieved -> clear message pointing to /health, no LLM call.
+	emptySnap := model.EvidenceSnapshot{
+		SearchID:        uuid.New(),
+		SnapshotHash:    "empty",
+		SourceIDs:       []string{},
+		SourcesForModel: []model.Source{},
+	}
+	_, err := Synthesize(context.Background(), emptySnap, map[string]model.Source{}, groqMock, SynthesisOptions{
+		Policy: security.DefaultPolicy(),
+	})
+	if err == nil {
+		t.Fatal("expected error for empty snapshot")
+	}
+	if err.Error() != "no sources retrieved — check provider status in /health" {
+		t.Fatalf("unexpected empty-snapshot error: %q", err.Error())
+	}
+	if len(groqMock.calls) != 0 {
+		t.Fatalf("expected no LLM call for empty snapshot, got %d", len(groqMock.calls))
+	}
+
+	// Case 2: non-empty snapshot, all sources denied by policy for inference_groq.
+	snap, byID := sampleSnapshotForSynthesis()
+	for i := range snap.SourcesForModel {
+		snap.SourcesForModel[i].IsDemo = false
+		snap.SourcesForModel[i].PermissionScope = model.PermissionScope{
+			Collect:        true,
+			Display:        true,
+			InferenceLocal: true,
+			InferenceGroq:  false,
+			Export:         true,
+		}
+	}
+	_, err = Synthesize(context.Background(), snap, byID, groqMock, SynthesisOptions{
+		Policy: security.DefaultPolicy(),
+	})
+	if err == nil {
+		t.Fatal("expected permission error when policy denies all sources for inference_groq")
+	}
+	if err.Error() != "no snapshot sources are permitted for inference_groq" {
+		t.Fatalf("unexpected policy-filtered error: %q", err.Error())
+	}
+	if len(groqMock.calls) != 0 {
+		t.Fatalf("expected no LLM call when all sources denied by policy, got %d", len(groqMock.calls))
 	}
 }

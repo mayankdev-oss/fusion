@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -14,11 +16,18 @@ import (
 	"github.com/mayankdev-oss/fusion/internal/providers"
 	"github.com/mayankdev-oss/fusion/internal/research"
 	"github.com/mayankdev-oss/fusion/internal/storage"
+	"github.com/mayankdev-oss/fusion/internal/ui"
 )
 
 func writeTempConfig(t *testing.T, fn func(*config.Config)) (cfgPath, dbPath string) {
 	t.Helper()
 	dir := t.TempDir()
+	// Isolate tests from the user's real ~/.fusion keys (groq.key / monid.key).
+	t.Setenv("HOME", dir)
+	t.Setenv("USERPROFILE", dir)
+	t.Setenv("GROQ_API_KEY", "")
+	t.Setenv("MONID_API_KEY", "")
+	t.Setenv("BROWSERLESS_API_KEY", "")
 	dbPath = filepath.Join(dir, "fusion.db")
 	cfgPath = filepath.Join(dir, "config.toml")
 	cfg := config.Default()
@@ -38,6 +47,67 @@ func runCLI(args ...string) (code int, stdout, stderr string) {
 	return code, outBuf.String(), errBuf.String()
 }
 
+func TestLocalSearchExportKeepsUnselectedResults(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Get("engines") != "mwmbl" || r.URL.Query().Get("time_range") != "" {
+			t.Errorf("unexpected search filters: %s", r.URL.RawQuery)
+		}
+		_, _ = w.Write([]byte(`{"results":[
+			{"title":"First","url":"https://example.org/a","engine":"mwmbl"},
+			{"title":"Second","url":"https://example.org/b","engine":"mwmbl"}
+		]}`))
+	}))
+	defer srv.Close()
+	t.Setenv("SEARXNG_URL", srv.URL)
+	t.Setenv("FUSION_DB_PATH", "")
+	cfgPath, dbPath := writeTempConfig(t, func(cfg *config.Config) {
+		cfg.Adapters.SearXNGEngines = []string{"mwmbl"}
+		cfg.Adapters.DisableWebFallback = true
+		cfg.Search.TimeRange = model.TimeRangeAll
+		cfg.Modes.Quick.MaxEvidenceGroups = 1
+		cfg.Trends.TopicReportEnabled = true
+		cfg.Permissions = map[model.Provider]model.PermissionScope{
+			model.ProviderGoogle: {Collect: true, Display: true, Cache: true, Export: true},
+			model.ProviderReddit: {}, model.ProviderX: {}, model.ProviderTopicTrends: {Collect: true, Display: true},
+		}
+	})
+	code, out, stderr := runCLI("search", "test", "--no-ai", "--config", cfgPath, "--format", "json")
+	var initial, exported research.ExportPayload
+	if code != 0 || json.Unmarshal([]byte(out), &initial) != nil || len(initial.Sources) != 2 || len(initial.ProviderStatuses) != 1 {
+		t.Fatalf("initial search: %s %s", out, stderr)
+	}
+	code, out, stderr = runCLI("export", initial.SearchID, "--config", cfgPath, "--format", "json")
+	if code != 0 || json.Unmarshal([]byte(out), &exported) != nil || len(exported.Sources) != 2 || exported.SnapshotHash != initial.SnapshotHash ||
+		exported.Sources[0].Upstream == nil || *exported.Sources[0].Upstream != "mwmbl" {
+		t.Fatalf("reloaded export: %s %s", out, stderr)
+	}
+	db, err := storage.Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	id, err := parseUUIDString(initial.SearchID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec, err := db.GetSearch(id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sources, err := db.GetSources(id, initial.GeneratedAt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	meta := decodeSearchMetadata(rec.FiltersJSON)
+	if meta.TrendKeyword != nil || initial.ProviderStatuses[0].Provider != model.ProviderGoogle {
+		t.Fatal("ordinary searches should skip Trends even when collection is permitted")
+	}
+	snap, all := reconstructSnapshot(rec, meta, sources)
+	if len(snap.SourcesForModel) != 1 || len(all) != 2 {
+		t.Fatalf("expected 1 model source and 2 stored sources, got %d and %d", len(snap.SourcesForModel), len(all))
+	}
+}
+
 func TestHelpAndVersion(t *testing.T) {
 	code, out, errOut := runCLI("--help")
 	if code != 0 {
@@ -55,22 +125,43 @@ func TestHelpAndVersion(t *testing.T) {
 	}
 }
 
-func TestNoArgsAndTUIPendingNotice(t *testing.T) {
-	for _, args := range [][]string{nil, {"--tui"}, {"--demo"}} {
-		code, out, errOut := runCLI(args...)
-		if code != 0 {
-			t.Fatalf("args=%v exit=%d stderr=%s", args, code, errOut)
+func TestBareFusionAndFlagsLaunchTUI(t *testing.T) {
+	cfgPath, _ := writeTempConfig(t, nil)
+
+	orig := runTUI
+	defer func() { runTUI = orig }()
+
+	var gotDemo []bool
+	var gotEmptyLive bool
+	runTUI = func(_ context.Context, ctrl ui.Controller) error {
+		st := ctrl.State()
+		gotDemo = append(gotDemo, st.Demo)
+		if !st.Demo {
+			gotEmptyLive = len(st.History) == 0 && len(st.TrendingNow) == 0 && len(st.Sources) == 0 && st.Report == nil
 		}
-		if !strings.Contains(strings.ToLower(out), "visual reference") {
-			t.Fatalf("args=%v expected TUI pending reference notice, got %q", args, out)
-		}
-		if !strings.Contains(out, "doctor --local") || !strings.Contains(out, "search") {
-			t.Fatalf("args=%v expected CLI command list, got %q", args, out)
-		}
+		return nil
 	}
-	_, out, _ := runCLI("--demo")
-	if !strings.Contains(out, "search --demo") {
-		t.Fatalf("--demo expected search --demo hint, got %q", out)
+
+	// Bare fusion (no args) launches live TUI with demo=false and zero synthetic data.
+	t.Setenv("FUSION_DB_PATH", filepath.Join(t.TempDir(), "live.db"))
+	code, _, errOut := runCLI()
+	if code != 0 {
+		t.Fatalf("bare fusion exit=%d stderr=%s", code, errOut)
+	}
+	code, _, errOut = runCLI("--tui", "--config", cfgPath)
+	if code != 0 {
+		t.Fatalf("--tui exit=%d stderr=%s", code, errOut)
+	}
+	code, _, errOut = runCLI("--demo", "--config", cfgPath)
+	if code != 0 {
+		t.Fatalf("--demo exit=%d stderr=%s", code, errOut)
+	}
+
+	if len(gotDemo) != 3 || gotDemo[0] || gotDemo[1] || !gotDemo[2] {
+		t.Fatalf("unexpected demo flags passed to runTUI: %v (want [false false true])", gotDemo)
+	}
+	if !gotEmptyLive {
+		t.Fatalf("expected live TUI launch to start strictly empty with zero synthetic data")
 	}
 }
 
@@ -232,6 +323,16 @@ func TestSearchDemoScenariosAndFormats(t *testing.T) {
 		}
 		if !strings.Contains(out, "Short Answer:") {
 			t.Fatalf("expected report on stdout, got:\n%s", out)
+		}
+	})
+
+	t.Run("no trend section when unrequested", func(t *testing.T) {
+		cfg, _ := writeTempConfig(t, nil)
+		for _, format := range []string{"text", "markdown"} {
+			code, out, errOut := runCLI("search", "--demo", "--source", "google", "--format", format, "--config", cfg, "Go TUI frameworks")
+			if code != 0 || strings.Contains(out, "Trend Context") || strings.Contains(errOut, "topic_trends") {
+				t.Fatalf("%s report should skip Trends: %s %s", format, out, errOut)
+			}
 		}
 	})
 
@@ -440,5 +541,21 @@ func TestHistoryExportAndCacheCommands(t *testing.T) {
 	code, out, errOut = runCLI("history", "--config", cfgPath)
 	if code != 0 || !strings.Contains(out, "No saved searches found.") {
 		t.Fatalf("expected empty history after clear-history, got exit=%d out=%q err=%q", code, out, errOut)
+	}
+}
+
+func TestCleanLegacyGoogleAnswersOnRead(t *testing.T) {
+	const raw = "AI Mode Conversation: topic\n\nCopiedCopyEdittopic\n\nSearching\n\nUseful paragraph.\n\nA copy of this chat will be included."
+	upstream := "google_ai_mode"
+	rows := []model.Source{
+		{ID: "W1", AdapterBackend: model.GoogleAIModeBackend, Upstream: &upstream, BodyExcerpt: raw},
+		{ID: "W2", AdapterBackend: "searxng", BodyExcerpt: raw},
+	}
+	snap, byID := reconstructSnapshot(model.SearchRecord{Query: "topic"}, SearchMetadata{}, rows)
+	if byID["W1"].BodyExcerpt != "Useful paragraph." || snap.SourcesForModel[0].BodyExcerpt != "Useful paragraph." {
+		t.Fatal("cached UI text leaked")
+	}
+	if rows[0].BodyExcerpt != raw || byID["W2"].BodyExcerpt != raw {
+		t.Fatal("modified input or unrelated source")
 	}
 }
